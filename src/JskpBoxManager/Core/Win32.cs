@@ -1,3 +1,5 @@
+using System.Drawing;
+using System.Drawing.Imaging;
 using System.Runtime.InteropServices;
 using System.Text;
 
@@ -61,6 +63,8 @@ public static class Win32
     [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint f);
     [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint msg, IntPtr w, IntPtr l);
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
+    [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr h, IntPtr hdc, uint flags);
+    [DllImport("user32.dll")] public static extern IntPtr GetClientRect(IntPtr h, out RECT r);
     [DllImport("user32.dll")] static extern bool MoveWindow(IntPtr h, int x, int y, int w, int ht, bool repaint);
     [DllImport("user32.dll")] static extern int GetSystemMetrics(int i);
     [DllImport("user32.dll")] static extern IntPtr SetParent(IntPtr child, IntPtr parent);
@@ -429,6 +433,78 @@ public static class Win32
         Thread.Sleep(40);
         mouse_event(0x0004, 0, 0, 0, IntPtr.Zero);
     }
+
+    /// <summary>
+    /// 后台点击：向指定窗口的**客户区坐标**投递鼠标消息，不移动真实光标、不需要窗口在前台。
+    ///
+    /// <para>
+    /// 为什么需要它（2026-12-07）：原来的 <see cref="ClickScreen"/> 用
+    /// <c>SetCursorPos</c> + <c>mouse_event</c>，是**真实鼠标事件**——
+    /// 会抢走用户的鼠标、窗口被遮挡时点到别的程序上，游戏窗被 `HideBrowserKeepGame`
+    /// 藏起来后更是必然落空。而「再次尝试」按钮就在那个被藏起来的微信小程序窗口里。
+    /// </para>
+    /// <para>
+    /// Chromium 系（QQ浏览器 / WeChatAppEx）在 <c>--no-sandbox</c> 下能正常接收
+    /// <c>WM_LBUTTONDOWN/UP</c>，所以直接 PostMessage 即可，不必 SetForegroundWindow。
+    /// </para>
+    /// </summary>
+    /// <param name="h">目标窗口句柄。</param>
+    /// <param name="clientX">客户区 X（不含标题栏/边框）。</param>
+    /// <param name="clientY">客户区 Y。</param>
+    public static bool PostClickClient(IntPtr h, int clientX, int clientY)
+    {
+        if (h == IntPtr.Zero || !IsWindow(h)) return false;
+        // lParam: 低 16 位 X、高 16 位 Y
+        IntPtr lp = (IntPtr)((clientY << 16) | (clientX & 0xFFFF));
+        PostMessage(h, WM_MOUSEMOVE, IntPtr.Zero, lp);
+        Thread.Sleep(30);
+        PostMessage(h, WM_LBUTTONDOWN, (IntPtr)MK_LBUTTON, lp);
+        Thread.Sleep(60);
+        PostMessage(h, WM_LBUTTONUP, IntPtr.Zero, lp);
+        return true;
+    }
+
+    /// <summary>
+    /// 用 <c>PrintWindow</c> 抓取窗口画面，**不受遮挡/前台状态影响**。
+    ///
+    /// <para>
+    /// 原来的 <c>Graphics.CopyFromScreen</c> 抓的是**屏幕上那块区域**——
+    /// 窗口被别的程序挡住时抓到的是遮挡物，被 `ForceHide` 隐藏后更是抓不到内容。
+    /// 实测 2026-12-07：游戏窗被藏起来后 CopyFromScreen 抓到了无关的编辑器界面。
+    /// </para>
+    /// <para>
+    /// <c>PW_RENDERFULLCONTENT</c>(2) 是 Chromium/DWM 内容必需的 flag，
+    /// 不加只能拿到白图。
+    /// </para>
+    /// </summary>
+    /// <returns>成功返回位图，调用方负责 Dispose；失败返回 null。</returns>
+    public static Bitmap GrabWindow(IntPtr h)
+    {
+        if (h == IntPtr.Zero || !IsWindow(h)) return null;
+        if (!GetWindowRect(h, out var r)) return null;
+        int w = r.Right - r.Left, ht = r.Bottom - r.Top;
+        if (w <= 0 || ht <= 0 || w > 8192 || ht > 8192) return null;
+        try
+        {
+            var bmp = new Bitmap(w, ht, PixelFormat.Format32bppArgb);
+            using (var g = Graphics.FromImage(bmp))
+            {
+                var hdc = g.GetHdc();
+                bool ok;
+                try { ok = PrintWindow(h, hdc, PW_RENDERFULLCONTENT); }
+                finally { g.ReleaseHdc(hdc); }
+                if (!ok) { bmp.Dispose(); return null; }
+            }
+            return bmp;
+        }
+        catch { return null; }
+    }
+
+    const uint PW_RENDERFULLCONTENT = 2;
+    const uint WM_MOUSEMOVE = 0x0200;
+    const uint WM_LBUTTONDOWN = 0x0201;
+    const uint WM_LBUTTONUP = 0x0202;
+    const int MK_LBUTTON = 0x0001;
 
     public static bool ClickWindowRatio(IntPtr h, double rx, double ry)
     {

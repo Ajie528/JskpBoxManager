@@ -264,64 +264,168 @@ public sealed class BoxView
     }
 
     /// <summary>
-    /// 「暂无法打开小程序」画在小程序页面里，标题仍是「向僵尸开炮」。按钮是页面中上部一条浅灰横条（约窗口高度 39%）。
-    /// 找到返回屏幕坐标。
+    /// 「暂无法打开小程序」的「再次尝试」按钮位置。
+    ///
+    /// <para>
+    /// **2026-12-07 重写**。旧实现取「所有浅灰像素的包围盒」，实测会被右上角的
+    /// 窗口控制栏（微信小程序那三个点/最小化/关闭图标，背景也是 <c>242,242,242</c>）
+    /// 污染成一个覆盖 Y 1.5%~35.4%、高 350px 的大块，远超「按钮」应有的高度（≤124），
+    /// 于是被判成「不是按钮」→ 返回 null → 点击落空 → 看门循环每 10 秒空点一次。
+    /// </para>
+    /// <para>
+    /// 新做法：**连通域标记**（flood fill），把浅灰像素分成一个个独立矩形，
+    /// 再挑「宽高比和位置都像按钮」的那个。这样控制栏和按钮会被分开，互不干扰。
+    /// </para>
+    /// <para>
+    /// 另外改用 <see cref="Win32.GrabWindow"/>（PrintWindow）取图：
+    /// 游戏窗被 <c>HideBrowserKeepGame</c> 藏起来后 <c>CopyFromScreen</c> 抓到的是
+    /// 屏幕上的其它窗口，永远找不到按钮。
+    /// </para>
     /// </summary>
     public Point? MiniProgramRetryPoint()
     {
         var h = GameHwnd;
-        if (h == IntPtr.Zero || !Win32.GetWindowRect(h, out var r)) return null;
-        int width = r.Right - r.Left, height = r.Bottom - r.Top;
-        if (width < 120 || height < 200 || r.Left <= -10000) return null;
+        if (h == IntPtr.Zero) return null;
+        using var bmp = Win32.GrabWindow(h);
+        if (bmp == null) return null;
+        int width = bmp.Width, height = bmp.Height;
+        if (width < 120 || height < 200) return null;
         try
         {
-            using var bmp = new Bitmap(width, height, PixelFormat.Format32bppArgb);
-            using (var g = Graphics.FromImage(bmp)) g.CopyFromScreen(r.Left, r.Top, 0, 0, new Size(width, height));
-            int minX = width, maxX = 0, minY = height, maxY = 0, count = 0;
-            int y0 = (int)(height * 0.30), y1 = (int)(height * 0.50);
-            for (int y = y0; y < y1; y += 2)
-                for (int x = 0; x < width; x += 2)
+            // ---- 1. 标记「浅灰按钮色」像素 ----
+            // 实测「再次尝试」按钮底色是 242,242,242，与白底(255)和深灰文字(31)都能分开。
+            // 容差放宽到 232~250，兼容缩放/合成带来的偏差。
+            var mask = new bool[width, height];
+            for (int y = 0; y < height; y++)
+                for (int x = 0; x < width; x++)
                 {
                     var c = bmp.GetPixel(x, y);
                     int spread = Math.Max(c.R, Math.Max(c.G, c.B)) - Math.Min(c.R, Math.Min(c.G, c.B));
-                    if (spread > 14 || c.R < 228 || c.R > 250) continue;
-                    count++;
-                    minX = Math.Min(minX, x); maxX = Math.Max(maxX, x);
-                    minY = Math.Min(minY, y); maxY = Math.Max(maxY, y);
+                    mask[x, y] = spread <= 10 && c.R >= 232 && c.R <= 250;
                 }
-            int barW = maxX - minX, barH = maxY - minY;
-            if (count < 80 || barW < width * 0.28 || barW > width * 0.62 || barH < 8 || barH > height * 0.12) return null;
-            return new Point(r.Left + (minX + maxX) / 2, r.Top + (minY + maxY) / 2);
+
+            // ---- 2. 连通域标记（只扫 y 在 20%~60% 的带内，避开顶部控制栏与底部留白）----
+            int y0 = (int)(height * 0.20), y1 = (int)(height * 0.60);
+            var seen = new bool[width, height];
+            (int X0, int Y0, int X1, int Y1, int Count) best = default;
+            for (int sy = y0; sy < y1; sy++)
+            {
+                for (int sx = 0; sx < width; sx++)
+                {
+                    if (!mask[sx, sy] || seen[sx, sy]) continue;
+                    // BFS
+                    int bx0 = sx, by0 = sy, bx1 = sx, by1 = sy, cnt = 0;
+                    var q = new Queue<(int X, int Y)>();
+                    q.Enqueue((sx, sy));
+                    seen[sx, sy] = true;
+                    while (q.Count > 0)
+                    {
+                        var (cx, cy) = q.Dequeue();
+                        cnt++;
+                        if (cx < bx0) bx0 = cx; if (cx > bx1) bx1 = cx;
+                        if (cy < by0) by0 = cy; if (cy > by1) by1 = cy;
+                        for (int dy = -1; dy <= 1; dy++)
+                            for (int dx = -1; dx <= 1; dx++)
+                            {
+                                int nx = cx + dx, ny = cy + dy;
+                                if (nx < 0 || ny < 0 || nx >= width || ny >= height) continue;
+                                if (seen[nx, ny] || !mask[nx, ny]) continue;
+                                seen[nx, ny] = true;
+                                q.Enqueue((nx, ny));
+                            }
+                    }
+                    int bw = bx1 - bx0 + 1, bh = by1 - by0 + 1;
+                    // ---- 3. 挑「像按钮」的那块 ----
+                    //   · 宽度占窗口 25%~90%（按钮较宽）
+                    //   · 高度 18~90px（实测约 60px，排除顶部控制栏那种细条或大块）
+                    //   · 宽高比 ≥ 3（横向扁条）
+                    //   · 像素密度高（实心矩形，不是零散文字）
+                    if (bw < width * 0.25 || bw > width * 0.90) continue;
+                    if (bh < 18 || bh > 90) continue;
+                    if (bw < bh * 3) continue;
+                    if (cnt < bw * bh * 0.55) continue;
+                    if (cnt > best.Count) best = (bx0, by0, bx1, by1, cnt);
+                }
+            }
+            if (best.Count == 0) return null;
+            int cxp = (best.X0 + best.X1) / 2;
+            int cyp = (best.Y0 + best.Y1) / 2;
+            _lastRetryClientPoint = new Point(cxp, cyp);
+            return new Point(cxp, cyp);
         }
         catch { return null; }
     }
 
+    /// <summary>上一次识别到的「再次尝试」按钮客户区坐标（供后台点击用）。</summary>
+    Point? _lastRetryClientPoint;
+
     public bool HasMiniProgramFail(out Point? point)
     {
         point = null;
+        // 有独立的错误窗口标题时直接算命中（那种情况点窗口就行）
         if (FindTitle(Titles.IsMiniProgramFail, false) != IntPtr.Zero) return true;
         if (!HasGameWindow) return false;
         point = MiniProgramRetryPoint();
         return point != null;
     }
 
+    /// <summary>
+    /// 微信运行时是否「只有主进程、没有渲染进程」——这是 WeChatAppEx 初始化失败的典型特征。
+    ///
+    /// <para>
+    /// 2026-12-07 实测：Sandboxie 侧刷
+    /// <c>SBIE2112 对象无法访问 \KnownDlls\kernel32.dll (C0000022)</c> +
+    /// <c>SBIE2181 无法将 SbieDll.dll 加载到目标进程</c> 时，
+    /// WeChatAppEx 只剩 main 进程（renderer / gpu 都没起来），
+    /// 此时游戏窗里显示「暂无法打开小程序」，点「再次尝试」一百次也没用
+    /// —— 因为小程序引擎压根没初始化起来，按钮是死的。
+    /// </para>
+    /// <para>
+    /// 判据：有 WeChatAppEx 主进程，但**既没有 renderer 也没有 gpu-process**。
+    /// 正常进入游戏后这两类各至少 1 个（实测 qb1 正常时 renderer x2 + gpu x2）。
+    /// </para>
+    /// </summary>
+    public bool WeChatRuntimeBroken
+    {
+        get
+        {
+            int main = 0, renderer = 0, gpu = 0;
+            foreach (var (pid, (name, cmd)) in Cmds)
+            {
+                if (!name.Equals("WeChatAppEx.exe", StringComparison.OrdinalIgnoreCase)) continue;
+                if (cmd.Contains("--type=renderer", StringComparison.OrdinalIgnoreCase)) renderer++;
+                else if (cmd.Contains("--type=gpu-process", StringComparison.OrdinalIgnoreCase)) gpu++;
+                else if (!cmd.Contains("--type=")) main++;
+            }
+            return main > 0 && renderer == 0 && gpu == 0;
+        }
+    }
+
+    /// <summary>
+    /// 点「再次尝试」。优先**后台点击**（PostMessage 到游戏窗客户区），
+    /// 不动真实光标、不需要窗口在前台、窗口被藏起来也有效。
+    /// </summary>
     public bool ClickMiniProgramRetry(Point? point)
     {
-        if (point != null)
+        var h = GameHwnd;
+        // 1) 用刚识别到的客户区坐标后台点击
+        var pt = point ?? _lastRetryClientPoint;
+        if (pt != null && h != IntPtr.Zero)
         {
-            Win32.ClickScreen(point.Value.X, point.Value.Y);
-            return true;
+            if (Win32.PostClickClient(h, pt.Value.X, pt.Value.Y)) return true;
         }
-        var h = FindTitle(Titles.IsMiniProgramFail, false);
-        if (h != IntPtr.Zero)
+        // 2) 退路：独立的「小程序失败」窗口，按 Enter
+        var failWin = FindTitle(Titles.IsMiniProgramFail, false);
+        if (failWin != IntPtr.Zero)
         {
-            Win32.ShowWindow(h, Win32.SW_RESTORE);
-            Win32.SetForegroundWindow(h);
+            Win32.ShowWindow(failWin, Win32.SW_RESTORE);
+            Win32.SetForegroundWindow(failWin);
             Thread.Sleep(200);
             Win32.PressEnter();
             return true;
         }
-        return Win32.ClickWindowRatio(GameHwnd, 0.50, 0.39);
+        // 3) 最后退路：按窗口比例点（旧的硬编码位置）
+        return Win32.ClickWindowRatio(h, 0.50, 0.39);
     }
 
     static DateTime _lastRendererSweep = DateTime.MinValue;

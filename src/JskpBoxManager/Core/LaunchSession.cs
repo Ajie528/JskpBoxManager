@@ -16,6 +16,11 @@ public sealed class LaunchSession
 
     public LaunchSession(string box) { _box = box; }
 
+    /// <summary>「再次尝试」已点过几次（超过 3 次说明按钮无效，改为冷启动重开）。</summary>
+    int mpRetryClicks;
+    /// <summary>因「小程序打不开」已经冷启动重开过几次（防止无限重启）。</summary>
+    int mpRestartCount;
+
     void L(string msg) => Log.Box(_box, msg);
     void Phase(BoxPhase p, string text) => BoxStatusFile.Write(_box, p, text);
 
@@ -1155,11 +1160,73 @@ public sealed class LaunchSession
                 uiGoneTicks = 0;
                 wxNoGameSince = null;
 
-                // 进游戏后的前两分钟仍可能卡在「暂无法打开小程序」
+                // 「暂无法打开小程序」重试策略。
+                //
+                // ★ 2026-12-07：改成递进式。之前是无脑每 10 秒点一次「再次尝试」，
+                //   实测 qb1 17:40 连续点了 6 次全部无效——因为那个按钮根本点不动：
+                //   Sandboxie 侧同时在刷 `SBIE2112 对象无法访问 \KnownDlls\kernel32.dll
+                //   (C0000022)` + `SBIE2181 无法将 SbieDll.dll 加载到目标进程`，
+                //   意思是 WeChatAppEx 连初始化都没完成。这种状态下点按钮没用，
+                //   只会白刷日志。
+                //
+                //   现在的策略：
+                //     · 前 3 次照旧点按钮（有时确实只是渲染慢，点一下就进去了）
+                //     · 超过 3 次说明不是「点一下就好」的状态，改为冷启动重开一次
+                //       （重试整个流程能重置 WeChatAppEx 的注入时机——实测 17:39:20
+                //         第 2 次尝试就成功了，所以重开是有效的）
                 if ((DateTime.Now - gameStartedAt).TotalMinutes < 2 && DateTime.Now >= _mpRetryNotBefore && v.HasMiniProgramFail(out var pt))
                 {
-                    if (v.ClickMiniProgramRetry(pt)) L("看门：小程序失败 → 点「再次尝试」");
-                    _mpRetryNotBefore = DateTime.Now.AddSeconds(10);
+                    // ★ 先判「这个按钮是不是死的」：WeChatAppEx 只有 main 没有 renderer/gpu
+                    //   说明小程序引擎没初始化起来（Sandboxie 侧 SBIE2112/2181 的典型后果），
+                    //   此时点「再次尝试」必定无效，直接走重开。
+                    if (v.WeChatRuntimeBroken)
+                    {
+                        L("看门：小程序失败 + 微信运行时只有主进程（无 renderer/gpu）"
+                            + "→ 判定初始化失败，不再点按钮，直接重开");
+                        mpRetryClicks = 99;   // 让下面的分支立即走重开
+                    }
+                    if (mpRetryClicks < 3)
+                    {
+                        mpRetryClicks++;
+                        if (v.ClickMiniProgramRetry(pt))
+                            L($"看门：小程序失败 → 点「再次尝试」（第 {mpRetryClicks}/3 次）");
+                        _mpRetryNotBefore = DateTime.Now.AddSeconds(10);
+                    }
+                    else
+                    {
+                        if (++mpRestartCount > 2)
+                        {
+                            L($"看门：小程序失败已重开 {mpRestartCount - 1} 次仍打不开 → 停止自动重试，"
+                                + "留在前台让你手动处理（可能是 Sandboxie 侧的问题，见 SBIE2112/2181）");
+                            Phase(BoxPhase.InGame, "游戏打不开小程序，需手动处理");
+                            mpRetryClicks = 0;
+                            _mpRetryNotBefore = DateTime.Now.AddMinutes(30);   // 半小时内不再试
+                            continue;
+                        }
+                        L($"看门：小程序连续失败 {mpRetryClicks} 次后仍无效 → 冷启动重开（第 {mpRestartCount}/2 次）"
+                            + "（这种状态点按钮不起作用，多半是 WeChatAppEx 初始化失败）");
+                        Phase(BoxPhase.Starting, "小程序打不开，正在重开…");
+                        try { Ilink.Save(_box, "mp-fail-restart"); } catch { }
+                        BoxRuntime.StopSoft(_box, true);
+                        Thread.Sleep(1500);
+                        BoxRuntime.StopForce(_box, false);
+                        try
+                        {
+                            BoxRuntime.EnsureWxRuntimeInBox(_box);
+                            BoxRuntime.Warmup(_box, false);
+                            BoxRuntime.ClearCrashRestore(_box);
+                            BoxRuntime.StartBrowser(_box, "mp-fail-restart");
+                        }
+                        catch (Exception ex) { L("小程序失败后重开出错：" + ex.Message); }
+                        mpRetryClicks = 0;
+                        hadGame = false;
+                        goneTicks = 0;
+                        uiGoneTicks = 0;
+                        gameStartedAt = DateTime.MinValue;
+                        wxNoGameSince = null;
+                        waitGameDeadline = DateTime.Now.AddMinutes(15);
+                        continue;
+                    }
                 }
 
                 if (v.HasGameUpdateDialog)

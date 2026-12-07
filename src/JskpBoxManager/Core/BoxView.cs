@@ -22,7 +22,18 @@ public sealed class BoxView
 
     static IntPtr _lastGameHwnd;
 
-    public BoxView(string box) : this(box, Sandboxie.Pids(box)) { }
+    /// <summary>
+    /// 取某沙箱的进程快照。
+    ///
+    /// <para>
+    /// 用 <see cref="Sandboxie.PidsOrFallback"/>：`SbieSvc` 老化后 `Start.exe /listpids`
+    /// 会对所有沙箱返回空（实测 2026-12-06：64 个线程卡在 LpcReceive），
+    /// 此时会自动改用 SbieDll 的 `SbieApi_QueryProcess` 兜底。
+    /// 没有这层兜底，程序会「看不见」正在运行的游戏和微信运行时，
+    /// 误判成启动失败并反复冷启动重开。
+    /// </para>
+    /// </summary>
+    public BoxView(string box) : this(box, Sandboxie.PidsOrFallback(box)) { }
 
     public BoxView(string box, List<int> pids)
     {

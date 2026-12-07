@@ -114,6 +114,120 @@ public static class Sandboxie
         return rest;
     }
 
+    /// <summary>
+    /// 沙箱内进程，**优先用 <see cref="Pids"/>，它返回空时自动改用 SbieDll 的官方 API**。
+    ///
+    /// <para>
+    /// **为什么需要这个**（2026-12-06 实测）：`SbieSvc` 运行久了会出现
+    /// **64 个线程全部卡在 <c>LpcReceive</c>** 的状态（内存也会从 12MB 涨到 238MB），
+    /// 此时 `Start.exe /box:N /listpids` 对**所有沙箱**都返回空——
+    /// 即使沙箱里明明有进程（实测手动起 cmd，加载着 SbieDll，listpids 仍返回空）。
+    /// 这会让 <see cref="BoxView"/> 完全瞎掉：看不见游戏窗、看不见微信运行时，
+    /// 于是启动流程误判「没等到微信运行时」→ 冷启动重开 → 每次重启又产生一堆卡死的
+    /// 解压进程 → 页面永远白屏。
+    /// </para>
+    /// <para>
+    /// **兜底方案**：直接调 <c>SbieDll.dll</c> 的 <c>SbieApi_QueryProcess</c>
+    /// （Sandboxie 自己的查询接口，走驱动而不是 Start.exe 的命令通道）。
+    /// 实测在 listpids 全空时它仍能准确返回每个进程的沙箱归属。
+    /// </para>
+    /// </summary>
+    public static List<int> PidsOrFallback(string box)
+    {
+        var viaStart = Pids(box);
+        if (viaStart.Count > 0) return viaStart;
+        return PidsViaApi(box);
+    }
+
+    // ---------- SbieDll 官方 API 兜底 ----------
+
+    [System.Runtime.InteropServices.UnmanagedFunctionPointer(
+        System.Runtime.InteropServices.CallingConvention.StdCall, CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+    delegate int SbieQueryProcessFn(IntPtr processId, System.Text.StringBuilder boxName,
+        System.Text.StringBuilder imageName, IntPtr sid, IntPtr sessionId);
+
+    static SbieQueryProcessFn _queryFn;
+    static bool _queryTried;
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true, CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+    static extern IntPtr LoadLibraryW(string path);
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true, CharSet = System.Runtime.InteropServices.CharSet.Ansi)]
+    static extern IntPtr GetProcAddress(IntPtr hModule, string procName);
+
+    /// <summary>
+    /// 从 SbieDll.dll 加载 <c>SbieApi_QueryProcess</c>。
+    ///
+    /// **必须显式 LoadLibrary 完整路径**：SbieDll.dll 不在 PATH 里，
+    /// 直接 <c>[DllImport("SbieDll.dll")]</c> 会报「找不到指定的模块」(0x8007007E)。
+    /// </summary>
+    static bool EnsureQueryFn()
+    {
+        if (_queryTried) return _queryFn != null;
+        _queryTried = true;
+        try
+        {
+            var dll = Path.Combine(EnvDetect.SbieDir, "SbieDll.dll");
+            if (!File.Exists(dll)) return false;
+            var h = LoadLibraryW(dll);
+            if (h == IntPtr.Zero) return false;
+            var p = GetProcAddress(h, "SbieApi_QueryProcess");
+            if (p == IntPtr.Zero) return false;
+            _queryFn = (SbieQueryProcessFn)System.Runtime.InteropServices.Marshal
+                .GetDelegateForFunctionPointer(p, typeof(SbieQueryProcessFn));
+            return true;
+        }
+        catch { return false; }
+    }
+
+    /// <summary>问 SbieDll：这个 PID 属于哪个沙箱。空字符串表示不在沙箱里。</summary>
+    public static string BoxOfPid(int pid)
+    {
+        if (!EnsureQueryFn()) return "";
+        try
+        {
+            var box = new System.Text.StringBuilder(128);
+            var img = new System.Text.StringBuilder(520);
+            int rc = _queryFn((IntPtr)pid, box, img, IntPtr.Zero, IntPtr.Zero);
+            return rc == 0 ? box.ToString() : "";
+        }
+        catch { return ""; }
+    }
+
+    static readonly string[] BoxProcessNames =
+    {
+        "QQBrowser", "WeChatAppEx", "WeChatAppHost", "SandboxieCrypto", "Start",
+    };
+
+    /// <summary>
+    /// 用 SbieDll API 枚举某沙箱的进程（<see cref="Pids"/> 失效时的兜底）。
+    ///
+    /// 做法：遍历所有可能的沙箱进程，用 <see cref="BoxOfPid"/> 问归属，
+    /// 匹配 <paramref name="box"/> 的收下。范围限定在浏览器/微信/沙箱助手这几个进程名，
+    /// 避免遍历全表太慢。
+    /// </summary>
+    public static List<int> PidsViaApi(string box)
+    {
+        var result = new List<int>();
+        if (!EnsureQueryFn()) return result;
+        try
+        {
+            foreach (var proc in Process.GetProcesses())
+            {
+                try
+                {
+                    if (!BoxProcessNames.Contains(proc.ProcessName, StringComparer.OrdinalIgnoreCase)) continue;
+                    if (string.Equals(BoxOfPid(proc.Id), box, StringComparison.OrdinalIgnoreCase))
+                        result.Add(proc.Id);
+                }
+                catch { }
+                finally { proc.Dispose(); }
+            }
+        }
+        catch { }
+        return result;
+    }
+
     /// <summary>listpids 本身的耗时：开机后 SbieSvc RPC 没就绪时会很慢。</summary>
     public static long ProbeListPidsMs(string box)
     {
@@ -240,7 +354,9 @@ public static class Sandboxie
         }
     }
 
-    /// <summary>当前 SbieSvc 主进程的内存占用（MB）；取不到返回 0。</summary>
+    /// <summary>
+    /// 当前 SbieSvc 主进程的内存占用（MB）；取不到返回 0。
+    /// </summary>
     public static long ServiceMemoryMb()
     {
         try

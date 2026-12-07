@@ -564,6 +564,12 @@ public sealed class LaunchSession
         bool _unzipNoted = false;
         var _unzipNotedAt = DateTime.MinValue;
         var _unzipSince = DateTime.Now;
+
+        // 扫码框宽限期：首次看到扫码框不立刻判「必须扫码」，先等这么久看游戏会不会自动起来。
+        // 2026-12-07 实测：凭证有效时扫码框只是加载期占位页，紧随其后游戏窗就出来了，
+        // 旧逻辑会在扫码框出现的瞬间判失败并强制停箱，把已经进游戏的窗口关掉。
+        var qrFirstSeenAt = DateTime.MinValue;
+        const int qrGraceSec = 15;
         // 有可用免扫凭证时，授权扫码层只是加载期过早弹出来的挡板：关掉它让 GameUrl 去自动授权。
         // 以前是原地等 60 秒就判「必须扫码」，但扫码层不下线时 ilink 根本不启动，AutoAuth 永远不会发出，
         // 等于必然失败（qb15 11-04 12:07 就是这样：手动关掉扫码框后 6 秒 AutoAuth ret=0 进游戏）。
@@ -712,15 +718,36 @@ public sealed class LaunchSession
                     }
                     if (!waitingQr)
                     {
-                        waitingQr = true;
-                        qrResumed = false;
-                        L("检测到强制扫码页 → 等微信扫码 | 窗口标题=" + v.TitlesSample());
-                        v.ShowQrWindow();
-                        NeedScan.Set(_box, revoked ? "key-revoked" : "strict-qr-auth-page");
-                        ScanHint.MarkQrScan(_box);
-                        Phase(BoxPhase.WaitingScan, "需要用微信扫码登录");
-                        // 同上：有历史凭证就先让外层试协议续期，不打断「确实需要扫码」的正常流程。
-                        if (HistoryCandidatesExist() && !_historyExhausted) return new(false, false, true, sawQr, credCleared && !revoked);
+                        // ★ 1.5.68：首次看到扫码框**不再立刻判「必须扫码」**。
+                        //
+                        // 2026-12-07 13:58 实测：qb1 启动时先弹扫码框，随即游戏窗就出来了
+                        // （说明凭证其实是好的，那层扫码只是加载期的占位/授权页），
+                        // 但旧逻辑在第一次 `HasStrictQr` 为真时就 `NeedScan.Set` 并返回，
+                        // 外层随即强制停箱——**把已经进游戏的窗口关掉了**，还白白打上「需扫码」标记。
+                        //
+                        // 现在：首次发现扫码框只记一笔，给它 `qrGraceSec` 秒宽限。
+                        // 宽限期内游戏窗一出现就走上面 `HasGameWindow` 分支正常返回；
+                        // 只有宽限期过了、扫码框还在，才认定这次真的需要扫码。
+                        if (qrFirstSeenAt == DateTime.MinValue)
+                        {
+                            qrFirstSeenAt = DateTime.Now;
+                            NeedScan.ClearQrStreak(_box);   // 别让这轮宽限期计入「连续两次扫码」判据
+                            L($"检测到扫码框，先等 {qrGraceSec} 秒看会不会自动进游戏"
+                                + "（凭证有效时它只是加载期占位页）| 窗口标题=" + v.TitlesSample());
+                            v.ShowQrWindow();       // 万一真要扫，先把窗口摆出来，不耽误用户
+                        }
+                        else if ((DateTime.Now - qrFirstSeenAt).TotalSeconds >= qrGraceSec)
+                        {
+                            waitingQr = true;
+                            qrResumed = false;
+                            L($"扫码框已挂 {qrGraceSec} 秒仍未进游戏 → 判定需要扫码 | 窗口标题=" + v.TitlesSample());
+                            v.ShowQrWindow();
+                            NeedScan.Set(_box, revoked ? "key-revoked" : "strict-qr-auth-page");
+                            ScanHint.MarkQrScan(_box);
+                            Phase(BoxPhase.WaitingScan, "需要用微信扫码登录");
+                            // 同上：有历史凭证就先让外层试协议续期，不打断「确实需要扫码」的正常流程。
+                            if (HistoryCandidatesExist() && !_historyExhausted) return new(false, false, true, sawQr, credCleared && !revoked);
+                        }
                     }
                     else if (LogDue(60))
                     {
@@ -743,6 +770,9 @@ public sealed class LaunchSession
                     waitingQr = false;
                     gameUrlNudged = true;
                     launchStarted = DateTime.Now;
+                    // 扫码框消失 → 宽限期重新计时：它再出现时要给同样的时间，
+                    // 不能拿几十分钟前的 qrFirstSeenAt 去比，否则会立刻判超时。
+                    qrFirstSeenAt = DateTime.MinValue;
                     sawWx = false;
                     wxGoneAfterSeen = 0;
                     continue;

@@ -1268,9 +1268,29 @@ public sealed class LaunchSession
             if (hadGame)
             {
                 goneTicks++;
-                L($"游戏窗消失 第 {goneTicks}");
+                // ★ 1.5.69：窗口消失 ≠ 游戏关闭。
+                //
+                // 玩家「重新打开游戏窗口」时，窗口会先销毁再重建，中间可能长时间处于
+                // 不可见状态；游戏更新、切分辨率、WeChatAppEx 内部重启 renderer 也会这样。
+                // 旧逻辑连续 3 个 tick（约 6 秒）看不到游戏窗就判「游戏已关闭」并停箱，
+                // 正好卡在这个空档里，把还在跑的游戏整箱关掉。
+                //
+                // 现在分两层判断：
+                //   1) 游戏进程（WeChatAppEx）还在 → 绝不判关闭，给足 60 个 tick（约 2 分钟）
+                //   2) 进程真的没了 → 才按原来的 3 个 tick 走
+                //
+                // HasWeChat 依赖 pids 列表（来自 listpids 或其兜底）。若两者都没拿到，
+                // v.Pids 会是空、HasWeChat 恒为 false —— 这时再用 SbieDll API 直接确认一次，
+                // 避免「工具看不见进程」被误当成「游戏真的关了」。
+                bool procAlive = v.HasWeChat;
+                if (!procAlive && v.Pids.Count == 0 && goneTicks >= 3)
+                    procAlive = HasWeChatViaApi();
+                int needTicks = procAlive ? 60 : 3;
+                if (goneTicks == 1 || (procAlive && goneTicks % 15 == 0))
+                    L($"游戏窗消失 第 {goneTicks}（游戏进程{(procAlive ? "仍在，继续等" : "已退出")}，"
+                        + $"判定阈值 {needTicks} tick）");
                 if (goneTicks == 1) try { Ilink.Save(_box, "game-closing"); } catch { }
-                if (goneTicks >= 3)
+                if (goneTicks >= needTicks)
                 {
                     // 游戏刚关：这是协议续期最安全的时机（运行时已退出，不会再把旧 key 写回文件）。
                     // 密钥超龄或保活留下请求时，先停箱换钥，再按原逻辑决定进常驻还是停箱。
@@ -1569,6 +1589,37 @@ public sealed class LaunchSession
         // 只有 break 跳出（例如「出现二维码 → 停止自动续期」）才会走到这里。
         // 返回 false 表示「结束看门」，交给外层流程处理 need-scan。
         L("常驻：已退出常驻循环");
+        return false;
+    }
+
+    /// <summary>
+    /// 直接问 SbieDll：这个沙箱里还有没有 WeChatAppEx（游戏本体）在跑。
+    ///
+    /// <para>
+    /// 用于「游戏窗消失」的判定兜底。正常路径靠 <see cref="BoxView.HasWeChat"/>，
+    /// 但它依赖 pids 列表；而 `Start.exe /listpids` 在某些环境下会对所有沙箱返回空
+    /// （2026-12-06 实测：SbieSvc 全新启动、sandbox 内 19 个进程，listpids 仍返回空）。
+    /// 这时 <c>BoxView.Pids</c> 是空的、`HasWeChat` 恒为 false，窗口一消失就会被误判成
+    /// 「游戏已关闭」而整箱停掉。这里用 SbieApi 再确认一次，避免误杀。
+    /// </para>
+    /// </summary>
+    bool HasWeChatViaApi()
+    {
+        try
+        {
+            foreach (var p in System.Diagnostics.Process.GetProcesses())
+            {
+                try
+                {
+                    if (p.ProcessName is not ("WeChatAppEx" or "WeChatAppHost")) continue;
+                    if (string.Equals(Sandboxie.BoxOfPid(p.Id), _box, StringComparison.OrdinalIgnoreCase))
+                        return true;
+                }
+                catch { }
+                finally { p.Dispose(); }
+            }
+        }
+        catch { }
         return false;
     }
 

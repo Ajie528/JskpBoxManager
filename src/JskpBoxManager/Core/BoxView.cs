@@ -156,12 +156,16 @@ public sealed class BoxView
     /// 首次加载或有热更新时，Chromium 会为每个解压任务 spawn 一个 Unzipper utility 进程，
     /// 峰值同时存在 **27~33 个**。每个都要向 <c>SandboxieRpcSs</c> 注册 RPC，
     /// 而它只有 7~8 个线程 → 通道被挤爆 → 连输入法和 Start.exe 都刷 SBIE2203，
-    /// 浏览器主线程等 IPC 响应 → 页面加载极慢。
+    /// 浏览器主线程等 IPC 响应 → 页面加载极慢 / 白屏。
     /// </para>
     /// <para>
     /// 这个过程本身是**正常的、会自愈的**：实测 27 → 23 → 5 → 1 约 30 秒收敛，
     /// 之后 renderer 从 0 涨到 21 个，页面正常。所以启动流程遇到它时**不该判超时重开**——
     /// 强制停箱会删掉解压进度，下次从头再来，形成死循环。
+    /// </para>
+    /// <para>
+    /// **调用位置很关键**：必须在免扫路径的「35 秒 CDP 刷新 / 50 秒冷启」之前判定。
+    /// 若只写在 <c>HasVisibleUi</c> 分支末尾，<c>WeChatRuntimeUp</c> 会更早 continue，豁免形同虚设。
     /// </para>
     /// </summary>
     public int UnzipWorkers

@@ -578,6 +578,10 @@ public sealed class RefreshSession
             int mpFail = 0, wxGone = 0;
             var lastTab = DateTime.MinValue;
             DateTime? uiSince = null, clearedQrSince = null;
+            // 与 LaunchSession.WaitForGame 相同：解压期间禁止 35s 刷新 / 50s 重开，否则丢进度死循环
+            bool unzipNoted = false;
+            var unzipLastSeen = DateTime.MinValue;
+            const int unzipGraceSec = 45;
             while (DateTime.Now < deadline)
             {
                 Thread.Sleep(3000);
@@ -607,8 +611,37 @@ public sealed class RefreshSession
                 }
                 clearedQrSince = null;
                 v.CloseRestorePage();
-                if ((DateTime.Now - lastTab).TotalSeconds >= 8) { Cdp.CloseExtraTabs(_box); lastTab = DateTime.Now; }
                 if (v.HasGameWindow) { r.SawGame = true; L("保活：游戏窗已出现 → 检查凭证是否换新"); break; }
+
+                int unzipWorkers = v.UnzipWorkers;
+                if (unzipWorkers > 0)
+                {
+                    unzipLastSeen = DateTime.Now;
+                    if (!unzipNoted)
+                    {
+                        unzipNoted = true;
+                        L($"保活：检测到游戏包解压中（Unzipper {unzipWorkers}）→ 暂停刷新/重开");
+                    }
+                    started = DateTime.Now;
+                    reloadDone = false;
+                    nudged = false;
+                    continue;
+                }
+                if (unzipLastSeen != DateTime.MinValue
+                    && (DateTime.Now - unzipLastSeen).TotalSeconds < unzipGraceSec)
+                {
+                    started = DateTime.Now;
+                    reloadDone = false;
+                    continue;
+                }
+                if (unzipNoted)
+                {
+                    unzipNoted = false;
+                    unzipLastSeen = DateTime.MinValue;
+                    L("保活：游戏包解压结束 → 恢复超时判定");
+                }
+
+                if ((DateTime.Now - lastTab).TotalSeconds >= 8) { Cdp.CloseExtraTabs(_box); lastTab = DateTime.Now; }
                 double wait = (DateTime.Now - started).TotalSeconds;
 
                 if (v.WeChatRuntimeUp)

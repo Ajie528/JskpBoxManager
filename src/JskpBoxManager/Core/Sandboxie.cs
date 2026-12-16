@@ -357,16 +357,58 @@ public static class Sandboxie
     /// <summary>
     /// 当前 SbieSvc 主进程的内存占用（MB）；取不到返回 0。
     /// </summary>
-    public static long ServiceMemoryMb()
+    public static long ServiceMemoryMb() => Snapshot().MemoryMb;
+
+    /// <summary>
+    /// SbieSvc 的一次快照，给界面显示和健康判断共用。
+    /// </summary>
+    /// <param name="Found">机器上有没有 SbieSvc 进程。</param>
+    /// <param name="MemoryMb">工作集（MB）。多实例时取最大那个——真正的服务主体总是最大的。</param>
+    /// <param name="Handles">句柄数。**只做参考**：实测同一台机器在 12:04 是 485、12:49 是 283，
+    /// 波动很大，不能当判据（2026-11-26 已经踩过一次「用看起来异常的数字当根因」的坑）。</param>
+    /// <param name="Threads">线程数。**没有区分度**：5.74.1 重启后立刻就是 65~71，一整天不变。</param>
+    /// <param name="StartedAt">进程启动时间；用来判断「这次重启到底有没有生效」。</param>
+    public readonly record struct ServiceStats(bool Found, long MemoryMb, int Handles, int Threads, DateTime StartedAt)
+    {
+        public string Text => !Found ? "SbieSvc 未运行"
+            : $"{MemoryMb}MB / {Handles} 句柄 / {Threads} 线程";
+    }
+
+    public static ServiceStats Snapshot()
     {
         try
         {
             var p = Process.GetProcessesByName("SbieSvc")
                 .OrderByDescending(x => x.WorkingSet64)
                 .FirstOrDefault();
-            return p == null ? 0 : p.WorkingSet64 / 1048576;
+            if (p == null) return default;
+            try
+            {
+                return new ServiceStats(true, p.WorkingSet64 / 1048576, p.HandleCount, p.Threads.Count, p.StartTime);
+            }
+            finally { p.Dispose(); }
         }
-        catch { return 0; }
+        catch { return default; }
+    }
+
+    /// <summary>
+    /// 哪些沙箱里还有进程在跑。**停 SbieSvc 会杀掉它们**，所以重启服务前必须先问一遍。
+    /// <para>
+    /// 用 <see cref="PidsOrFallback"/> 而不是 <see cref="Pids"/>：后者在服务老化时会出现
+    /// 「沙箱明明有进程却返回空」（见 <see cref="PidsOrFallback"/> 的说明），
+    /// 这里宁可多花一点时间，也不能漏报——漏报的后果是静默杀掉正在挂机的号。
+    /// </para>
+    /// </summary>
+    public static List<string> RunningBoxes()
+    {
+        var list = new List<string>();
+        if (!EnvDetect.SbieOk) return list;
+        foreach (var b in QueryBoxes())
+        {
+            try { if (PidsOrFallback(b).Count > 0) list.Add(b); }
+            catch { }
+        }
+        return list;
     }
 
     /// <summary>

@@ -56,6 +56,9 @@
                 <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
                     <Button x:Name="BtnNewVersion" Visibility="Collapsed" Style="{StaticResource LinkBtn}" Foreground="#4ADE80" FontWeight="SemiBold" Margin="0,0,20,0" Click="NewVersion_Click"/>
                     <TextBlock x:Name="TxtEnv" Foreground="#CBD5E1" Margin="0,0,20,0" VerticalAlignment="Center"/>
+                    <Button x:Name="BtnRestartSbie" Content="重启 Sandboxie 服务" Style="{StaticResource LinkBtn}" Foreground="#FCA5A5" Margin="0,0,20,0"
+                            Click="RestartSbie_Click"
+                            ToolTip="把 SbieSvc（Sandboxie 服务）重置回 10~20MB 基线。修复「启动后永远卡在游戏中心 / 浏览器建不出子进程」最快的一步。会杀掉所有沙箱内进程（挂机的游戏会掉线），需要管理员权限。按住 Shift 点击 = 强制重启"/>
                     <Button Content="导入旧版数据" Style="{StaticResource LinkBtn}" Foreground="#93C5FD" Click="Import_Click"/>
                     <Button Content="路径设置" Style="{StaticResource LinkBtn}" Foreground="#93C5FD" Click="Paths_Click"/>
                     <Button Content="导出诊断包" Style="{StaticResource LinkBtn}" Foreground="#93C5FD" Click="Diag_Click"/>

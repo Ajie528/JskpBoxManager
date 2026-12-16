@@ -17,6 +17,7 @@ public partial class MainWindow : Window
     readonly DispatcherTimer _timer = new() { Interval = TimeSpan.FromSeconds(5) };
     int _autoFitRuns;
     bool _refreshing;
+    bool _sbieRefreshing;
     int _busy;
     string _detailBox;
     Action _bannerAction;
@@ -33,7 +34,7 @@ public partial class MainWindow : Window
         SyncNotifyUi();
         LoadTrimConfig();
         // 1.5.63 起不再启动「主动探测」后台线程（AutoAuthKey 实测无寿命上限，探测纯烧额度）
-        _timer.Tick += async (_, _) => { await RefreshAsync(); MaybeAutoTrim(); MaybeCheckNotify(); KeepAboveTopmost(); };
+        _timer.Tick += async (_, _) => { await RefreshAsync(); RefreshSbieStatus(); MaybeAutoTrim(); MaybeCheckNotify(); KeepAboveTopmost(); };
         Loaded += async (_, _) =>
         {
             AutoFitColumnWidths();
@@ -239,6 +240,81 @@ public partial class MainWindow : Window
         var qq = EnvDetect.QqOk ? $"QQ浏览器 {EnvDetect.QqVersion()}" : "QQ浏览器 未找到";
         TxtEnv.Text = $"{sb}  ·  {qq}";
         TxtEnv.ToolTip = $"Sandboxie：{EnvDetect.SbieStart}\nQQ 浏览器：{EnvDetect.QqCoreExe()}\n沙箱目录：{EnvDetect.SandboxRoot}\n程序目录：{AppPaths.AppDir}";
+        RefreshSbieStatus();
+    }
+
+    /// <summary>把 SbieSvc 当前占用画在按钮上，超阈值标红提示该重启了。</summary>
+    async void RefreshSbieStatus()
+    {
+        // 定时器 5 秒一次、UpdateEnvText 也会调，避免上一次还没回来就又发一次
+        if (_sbieRefreshing) return;
+        _sbieRefreshing = true;
+        try
+        {
+            // GetProcessesByName 要遍历进程表（实测十几毫秒），别放在 UI 线程上——
+            // 这个函数每 5 秒被定时器调一次，卡一下就是肉眼可见的表格停顿。
+            Sandboxie.ServiceStats st;
+            try { st = await Task.Run(Sandboxie.Snapshot); }
+            catch { return; }
+
+            if (!st.Found)
+            {
+                BtnRestartSbie.Content = "重启 Sandboxie 服务（未运行）";
+                BtnRestartSbie.Foreground = new SolidColorBrush(Color.FromRgb(0xFC, 0xA5, 0xA5));
+                return;
+            }
+
+            bool bad = st.MemoryMb >= BoxRuntime.SbieMemoryWarnMb;
+            // 正常时按钮朴素一点；超阈值才用红色，避免常驻在顶栏抢注意力
+            BtnRestartSbie.Content = bad
+                ? $"重启 Sandboxie 服务 ⚠ {st.MemoryMb}MB"
+                : $"重启 Sandboxie 服务 · {st.MemoryMb}MB";
+            BtnRestartSbie.Foreground = bad
+                ? new SolidColorBrush(Color.FromRgb(0xFC, 0xA5, 0xA5))
+                : new SolidColorBrush(Color.FromRgb(0x94, 0xA3, 0xB8));
+            BtnRestartSbie.ToolTip =
+                $"SbieSvc 当前：{st.Text}（正常 10~20MB，超过 {BoxRuntime.SbieMemoryWarnMb}MB 会拖垮沙箱启动）\n"
+                + "重启可把它重置回基线，修复「启动后永远卡在游戏中心」。\n"
+                + "⚠ 会杀掉所有沙箱内进程，挂机的游戏会掉线。需要管理员权限。\n"
+                + "按住 Shift 点击 = 强制重启（沙箱里有进程也照停）。";
+        }
+        finally { _sbieRefreshing = false; }
+    }
+
+    /// <summary>
+    /// 手动重启 Sandboxie 服务。这是「卡在游戏中心」最快的自救手段：
+    /// 服务内存是已分配不归还的，只能靠重启进程释放（详见 Sandboxie.RestartService 的说明）。
+    /// </summary>
+    async void RestartSbie_Click(object sender, RoutedEventArgs e)
+    {
+        if (!Sandboxie.IsElevated)
+        {
+            ShowBanner("重启 Sandboxie 服务需要管理员权限。请关掉本程序，右键「以管理员身份运行」后再试；或者直接重启电脑。",
+                "知道了", HideBanner);
+            return;
+        }
+
+        bool force = (Keyboard.Modifiers & ModifierKeys.Shift) == ModifierKeys.Shift;
+        var running = await Task.Run(() => Sandboxie.RunningBoxes());
+        var st = await Task.Run(Sandboxie.Snapshot);
+
+        var tip = $"当前 SbieSvc：{st.Text}\n";
+        if (running.Count > 0)
+            tip += $"\n⚠ 这些沙箱里还有进程在跑，停服务会把它们全部杀掉（挂机的游戏会掉线）：\n    {string.Join("、", running)}\n";
+        tip += force
+            ? "\n已按住 Shift：即使有沙箱在跑也会强制重启。确定继续？"
+            : "\n确定重启 Sandboxie 服务？";
+
+        if (MessageBox.Show(this, tip, "重启 Sandboxie 服务", MessageBoxButton.YesNo,
+                running.Count > 0 ? MessageBoxImage.Warning : MessageBoxImage.Question) != MessageBoxResult.Yes) return;
+
+        var (ok, msg) = await RunBusy("正在重启 Sandboxie 服务…", () => BoxRuntime.RestartSandboxieService(force));
+        RefreshSbieStatus();
+        SetStatus(ok ? "Sandboxie 服务已重启：" + msg : msg);
+        if (ok)
+            ShowBanner("Sandboxie 服务已重置：" + msg + "。现在可以重新「启动游戏」了。", "知道了", HideBanner);
+        else
+            MessageBox.Show(this, msg, "重启 Sandboxie 服务失败", MessageBoxButton.OK, MessageBoxImage.Warning);
     }
 
     bool CheckEnvBanner()
@@ -524,13 +600,20 @@ public partial class MainWindow : Window
 
     async Task RunBusy(string message, Action work) => await RunBusy<int>(message, () => { work(); return 0; });
 
-    void Start_Click(object sender, RoutedEventArgs e)
+    async void Start_Click(object sender, RoutedEventArgs e)
     {
         var boxes = Selected.Select(r => r.Box).ToList();
         if (boxes.Count == 0) return;
         var dup = Selected.Where(r => r.Summary?.Warning.Length > 0).Select(r => r.Box).ToList();
         if (dup.Count > 1 && MessageBox.Show(this, $"{string.Join("、", dup)} 登录的是同一个微信号，同时打开会互相顶掉。仍然启动？",
                 "同一个微信号", MessageBoxButton.YesNo, MessageBoxImage.Warning) != MessageBoxResult.Yes) return;
+
+        // 启动前先看 Sandboxie 服务。**这一步比什么都重要**：
+        // 2026-12-08 qb12 卡在游戏中心一小时，根因就是 SbieSvc 涨到 174.8MB——
+        // 运行时只建得出 network+gpu，renderer 和 ILinkServiceHost 一个都起不来。
+        // 这里不自动重启（用户可能正有别的号在挂机），只给一次明确的提醒和选择。
+        if (!await WarnIfSbieUnhealthyAsync()) return;
+
         _ = Task.Run(() =>
         {
             for (int i = 0; i < boxes.Count; i++)
@@ -542,6 +625,43 @@ public partial class MainWindow : Window
         });
         SetStatus(boxes.Count == 1 ? $"正在启动 {boxes[0]}，几秒后会出现游戏窗口；需要扫码时会弹出二维码" : $"将依次启动 {boxes.Count} 个沙箱（每个间隔 15 秒）");
         foreach (var r in Selected) BoxStatusFile.Write(r.Box, BoxPhase.Starting, "正在启动…");
+    }
+
+    /// <summary>
+    /// SbieSvc 内存超标时提醒一次，让用户决定「先重启服务」还是「就这样启动」。
+    /// 返回 false 表示用户选择先去重启（本次启动取消）。
+    ///
+    /// <para>
+    /// 为什么不在启动流程里自动重启：那个条件（"没有沙箱在跑"）在 16 个号常驻的场景下
+    /// 几乎永远不成立，所以必须在这里、由用户当面决定要不要牺牲在挂机的号。
+    /// </para>
+    /// </summary>
+    async Task<bool> WarnIfSbieUnhealthyAsync()
+    {
+        long mb;
+        try { mb = await Task.Run(Sandboxie.ServiceMemoryMb); }
+        catch { return true; }
+        if (mb < BoxRuntime.SbieMemoryWarnMb) return true;
+
+        // 超标才查有哪些在跑：这一步要逐个 listpids，16 个号约 2 秒，不能放 UI 线程
+        SetStatus($"Sandboxie 服务已占用 {mb}MB，正在检查有哪些沙箱在跑…");
+        List<string> running;
+        try { running = await Task.Run(Sandboxie.RunningBoxes); }
+        catch { running = new List<string>(); }
+        SetStatus("就绪");
+
+        var text = $"Sandboxie 服务（SbieSvc）现在占用 {mb}MB，正常只有 10~20MB。\n\n"
+                 + "服务涨到这个程度时，沙箱内的浏览器和微信运行时很可能建不出子进程，"
+                 + "表现就是「启动后一直停在游戏中心，怎么等都不进游戏」。\n\n"
+                 + (running.Count > 0
+                     ? $"现在还有 {running.Count} 个沙箱在跑（{string.Join("、", running)}），重启服务会把它们全部杀掉，挂机的游戏会掉线。\n\n"
+                     : "现在没有沙箱在跑，可以直接重启。\n\n")
+                 + "建议：先点「是」去重启服务，再重新启动游戏（成功率最高）。\n"
+                 + "点「否」= 就这样启动（可能卡住，需要的话回来点顶栏的「重启 Sandboxie 服务」）。";
+
+        var r = MessageBox.Show(this, text, "Sandboxie 服务偏高，建议先重启",
+            MessageBoxButton.YesNo, MessageBoxImage.Warning);
+        return r == MessageBoxResult.No;   // Yes = 先去重启，取消本次启动
     }
 
     static void LaunchProcess(string verb, string box)

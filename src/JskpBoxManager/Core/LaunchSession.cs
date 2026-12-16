@@ -156,11 +156,60 @@ public sealed class LaunchSession
         catch (Exception ex) { L("启动预检出错：" + ex.Message); }
     }
 
+    /// <summary>
+    /// 启动前先看一眼 Sandboxie 服务。**这是「卡在游戏中心」最省事的一道拦截。**
+    ///
+    /// <para>
+    /// 2026-12-08 的实测：qb12 从 11:47 到 12:47 反复冷启 3 次、扫码浮层反复弹出，
+    /// 而当时 SbieSvc 是 <b>174.8MB</b>（正常 10~20MB）。表现为运行时只能拉起
+    /// network+gpu 两个子进程，**renderer 和 ILinkServiceHost 一个都建不出来**
+    /// → 免扫登录链断 → 游戏中心永远等不到小程序。
+    /// 手动重启服务回到 11.6MB 之后，同一个沙箱一次就进去了。
+    /// </para>
+    /// <para>
+    /// **这里只负责「发现并记下来」，不动手修。** 真正的修复在
+    /// <see cref="BoxRuntime.Warmup"/> 里调 <see cref="BoxRuntime.CheckSbieHealth"/>——
+    /// 那里对所有会话类型（启动/保活/恢复/抓包）都生效，覆盖面更全。
+    /// 而且 `CheckSbieHealth` 超标时要逐个沙箱 listpids 确认「没有人在跑」，
+    /// 16 个号约 2 秒；在这里再调一次纯属重复劳动。
+    /// </para>
+    /// </summary>
+    void PreflightSbieHealth()
+    {
+        try
+        {
+            var st = Sandboxie.Snapshot();
+            if (!st.Found)
+            {
+                L("启动预检：SbieSvc 没在运行 → 尝试拉起");
+                Sandboxie.EnsureService();
+                st = Sandboxie.Snapshot();
+                if (!st.Found) { L("启动预检：SbieSvc 仍然没起来，启动可能失败"); return; }
+                L($"启动预检：SbieSvc 已拉起（{st.MemoryMb}MB / {st.Handles} 句柄）");
+                return;
+            }
+
+            if (st.MemoryMb < BoxRuntime.SbieMemoryWarnMb)
+            {
+                L($"启动预检：SbieSvc 正常（{st.MemoryMb}MB / {st.Handles} 句柄）");
+                return;
+            }
+
+            L($"启动预检：⚠ SbieSvc 已涨到 {st.MemoryMb}MB（正常 10~20MB）"
+            + "—— 这种状态下运行时很可能只建得出 network+gpu，renderer 和 ilink 起不来，"
+            + "表现就是卡在游戏中心。接下来会尝试自动重置（有别的沙箱在跑时不会动手）。");
+        }
+        catch (Exception ex) { L("启动预检（服务健康）出错：" + ex.Message); }
+    }
+
     void RunLocked()
     {
         if (!EnvDetect.SbieOk) throw new InvalidOperationException("找不到 Sandboxie-Plus");
         if (!EnvDetect.QqOk) throw new InvalidOperationException("找不到 QQ 浏览器");
-        Phase(BoxPhase.Starting, "正在启动…");        // 先看标记是不是过时了：标记之后沙箱里已经出现更新的有效凭证（重新扫码、直接开沙箱、导入凭证）
+        Phase(BoxPhase.Starting, "正在启动…");
+        PreflightSbieHealth();
+
+        // 先看标记是不是过时了：标记之后沙箱里已经出现更新的有效凭证（重新扫码、直接开沙箱、导入凭证）
         // 就不该再拿旧标记降级成「必须扫码」。以前只在进游戏后才清，结果钥匙已经换了还按需扫码处理
         // （qb15 11-04 12:07：钥匙 12:04:44 就换新了，标记停在 11:28:55，启动照样干等扫码框）。
         try { NeedScan.ClearIfRenewed(_box); } catch { }
@@ -564,11 +613,15 @@ public sealed class LaunchSession
         Cdp.PageState lastPage = null;
         int pageProbeFails = 0, pageReopens = 0;
 
-        // 解压豁免：游戏包解压期间（Unzipper 进程存在）暂停一切超时/刷新判定。
-        // 见 HasVisibleUi 分支里的详细说明。
+        // 解压豁免：游戏包解压期间（Unzipper 进程存在）暂停一切超时/刷新/关标签/冷启。
+        // ★ 必须放在 HasGameWindow 之后、CloseExtraTabs / 免扫 35 秒刷新 / 50 秒冷启之前。
+        //   旧代码把豁免写在 HasVisibleUi 分支末尾，但 WeChatRuntimeUp + savedLogin 路径
+        //   会更早 continue，解压时照样 CDP 刷新 / 重开 GameUrl / 冷启动 → 解压进度丢失死循环。
         bool _unzipNoted = false;
         var _unzipNotedAt = DateTime.MinValue;
-        var _unzipSince = DateTime.Now;
+        var _unzipSince = DateTime.MinValue;   // 首次检测到 Unzipper 时才起算（不是 WaitForGame 入口）
+        var _unzipLastSeen = DateTime.MinValue;
+        const int unzipGraceSec = 45;          // Unzipper 刚散尽后 renderer 仍在往上涨，继续豁免
 
         // 扫码框宽限期：首次看到扫码框不立刻判「必须扫码」，先等这么久看游戏会不会自动起来。
         // 2026-12-07 实测：凭证有效时扫码框只是加载期占位页，紧随其后游戏窗就出来了，
@@ -632,6 +685,83 @@ public sealed class LaunchSession
                     }
                 }
                 if (v.CloseRestorePage()) L("已关闭「要恢复页面吗」对话框");
+
+                // 加载页标题也是「向僵尸开炮」：标题窗稳定几秒且没出现失败页，或凭证已换新，才算进了游戏
+                if (v.HasGameWindow)
+                {
+                    gameSince ??= DateTime.Now;
+                    bool renewed = baseline != null && Ilink.RenewedSince(_box, baseline.LaunchUtc);
+                    if (renewed || (DateTime.Now - gameSince.Value).TotalSeconds >= 8)
+                    {
+                        L($"游戏窗已确认（凭证已换新={renewed})");
+                        return new(true, false, false, sawQr, credCleared && !revoked);
+                    }
+                    continue;
+                }
+                gameSince = null;
+
+                // ★ 解压豁免（HasGameWindow 之后立刻判，覆盖后面所有超时/刷新/关标签/冷启）。
+                //
+                //   游戏包有 4421MB / 23443 个文件，首次加载或有热更新时，Chromium 会
+                //   为每个解压任务 spawn 一个 Unzipper utility 进程，峰值同时 27~33 个。
+                //   每个都要向 SandboxieRpcSs 注册 RPC，而它只有 7~8 个线程 → 通道被挤爆
+                //   → 连输入法和 Start.exe 都刷 SBIE2203，浏览器主线程等 IPC → 页面极慢/白屏。
+                //
+                //   这个过程本身正常且会自愈：实测 27 → 23 → 5 → 1 约 30 秒收敛，
+                //   之后 renderer 从 0 涨到 21 个，页面正常。
+                //
+                //   所以解压期间**不能**刷新页面、关多余标签、关标签重开、冷启动重开——
+                //   每一个都会删掉解压进度，下次从头再来，死循环。
+                int unzipWorkers = v.UnzipWorkers;
+                if (unzipWorkers > 0)
+                {
+                    if (_unzipSince == DateTime.MinValue) _unzipSince = DateTime.Now;
+                    _unzipLastSeen = DateTime.Now;
+                    if (!_unzipNoted || (DateTime.Now - _unzipNotedAt).TotalSeconds >= 30)
+                    {
+                        _unzipNoted = true;
+                        _unzipNotedAt = DateTime.Now;
+                        L($"检测到游戏包解压中（Unzipper 进程 {unzipWorkers} 个）→ 暂停超时判定，等它解完"
+                            + "（此时页面慢/白屏是正常的，强杀会丢失解压进度）");
+                        Phase(BoxPhase.Starting, $"正在解压游戏包（{unzipWorkers} 个任务）…");
+                    }
+                    launchStarted = DateTime.Now;
+                    pageReloadDone = false;
+                    gameUrlNudged = false;
+                    pageStallSince = DateTime.MinValue;
+                    lastPage = null;
+                    pageProbeFails = 0;
+                    pageReopens = 0;
+                    noUiSince = null;
+                    if ((DateTime.Now - _unzipSince).TotalSeconds >= 900)
+                    {
+                        L("解压已持续 15 分钟仍未结束 → 判定异常，冷启动重开");
+                        return new(false, true, false, sawQr, credCleared && !revoked);
+                    }
+                    continue;
+                }
+                if (_unzipLastSeen != DateTime.MinValue
+                    && (DateTime.Now - _unzipLastSeen).TotalSeconds < unzipGraceSec)
+                {
+                    // Unzipper 刚散尽：RpcSs 还在消化，renderer 还在往上涨。
+                    // 这几十秒里 40/90 秒超时和 CDP 刷新同样会打断。
+                    if (LogDue(30))
+                        L($"解压刚结束，再等 {unzipGraceSec - (int)(DateTime.Now - _unzipLastSeen).TotalSeconds}s 让 renderer 起来"
+                            + "（仍暂停刷新/冷启）");
+                    launchStarted = DateTime.Now;
+                    pageReloadDone = false;
+                    pageStallSince = DateTime.MinValue;
+                    noUiSince = null;
+                    continue;
+                }
+                if (_unzipNoted)
+                {
+                    _unzipNoted = false;
+                    _unzipSince = DateTime.MinValue;
+                    _unzipLastSeen = DateTime.MinValue;
+                    L("游戏包解压结束 → 恢复正常超时判定");
+                }
+
                 if (!waitingQr && (DateTime.Now - lastTabClean).TotalSeconds >= 6)
                 {
                     int n = Cdp.CloseExtraTabs(_box);
@@ -656,20 +786,6 @@ public sealed class LaunchSession
                     continue;
                 }
                 mpFailTicks = 0;
-
-                // 加载页标题也是「向僵尸开炮」：标题窗稳定几秒且没出现失败页，或凭证已换新，才算进了游戏
-                if (v.HasGameWindow)
-                {
-                    gameSince ??= DateTime.Now;
-                    bool renewed = baseline != null && Ilink.RenewedSince(_box, baseline.LaunchUtc);
-                    if (renewed || (DateTime.Now - gameSince.Value).TotalSeconds >= 8)
-                    {
-                        L($"游戏窗已确认（凭证已换新={renewed})");
-                        return new(true, false, false, sawQr, credCleared && !revoked);
-                    }
-                    continue;
-                }
-                gameSince = null;
 
                 if (v.HasStrictQr)
                 {
@@ -891,51 +1007,8 @@ public sealed class LaunchSession
                     double uiWait = (DateTime.Now - launchStarted).TotalSeconds;
                     if (LogDue(30)) L("浏览器界面（不是扫码页）→ 等游戏...");
 
-                    // ★ 解压豁免（必须放在最前面，覆盖后面所有超时/刷新/假死判定）。
-                    //
-                    //   游戏包有 4421MB / 23443 个文件，首次加载或有热更新时，Chromium 会
-                    //   为每个解压任务 spawn 一个 Unzipper utility 进程，峰值同时 27~33 个。
-                    //   每个都要向 SandboxieRpcSs 注册 RPC，而它只有 7~8 个线程 → 通道被挤爆
-                    //   → 连输入法和 Start.exe 都刷 SBIE2203，浏览器主线程等 IPC → 页面极慢。
-                    //
-                    //   这个过程本身正常且会自愈：实测 27 → 23 → 5 → 1 约 30 秒收敛，
-                    //   之后 renderer 从 0 涨到 21 个，页面正常。
-                    //
-                    //   所以解压期间**不能**刷新页面（打断下载）、**不能**关标签重开、
-                    //   **不能**冷启动重开 —— 每一个都会删掉解压进度，下次从头再来，死循环。
-                    int unzipWorkers = v.UnzipWorkers;
-                    if (unzipWorkers > 0)
-                    {
-                        if (!_unzipNoted || (DateTime.Now - _unzipNotedAt).TotalSeconds >= 30)
-                        {
-                            _unzipNoted = true;
-                            _unzipNotedAt = DateTime.Now;
-                            L($"检测到游戏包解压中（Unzipper 进程 {unzipWorkers} 个）→ 暂停超时判定，等它解完"
-                                + "（此时页面慢是正常的，强杀会丢失解压进度）");
-                            Phase(BoxPhase.Starting, $"正在解压游戏包（{unzipWorkers} 个任务）…");
-                        }
-                        // 重置所有计时器与探测状态，让解压结束后的判定从干净状态开始
-                        launchStarted = DateTime.Now;
-                        pageReloadDone = false;
-                        pageStallSince = DateTime.MinValue;
-                        lastPage = null;
-                        pageProbeFails = 0;
-                        pageReopens = 0;
-                        if ((DateTime.Now - _unzipSince).TotalSeconds >= 900)
-                        {
-                            L("解压已持续 15 分钟仍未结束 → 判定异常，冷启动重开");
-                            return new(false, true, false, sawQr, credCleared && !revoked);
-                        }
-                        continue;
-                    }
-                    if (_unzipNoted)
-                    {
-                        _unzipNoted = false;
-                        _unzipSince = DateTime.Now;
-                        L("游戏包解压结束 → 恢复正常超时判定");
-                    }
-
                     // ★ 页面就绪探测：窗口标题叫「游戏中心」不代表页面真的跑起来了。
+                    //   （解压豁免已提前到本循环前部，这里只处理解压结束后的假死。）
                     //   实测 qb1 2026-11-23 09:02：readyState 永远是 interactive、load 事件从不触发、
                     //   49 张图里 36 张 complete 永远为 false，而同一页面里 fetch 同一张 CDN 图只要 162ms
                     //   —— 网络没慢，是这个渲染/网络服务假死了。这种页面永远不会去拉起小程序，
@@ -1010,15 +1083,7 @@ public sealed class LaunchSession
 
                 noUiSince ??= DateTime.Now;
                 double noUi = (DateTime.Now - noUiSince.Value).TotalSeconds;
-                // 解压期间也别催窗口：Unzipper 占满 RpcSs 时主进程创建窗口会很慢
-                int noUiUnzip = v.UnzipWorkers;
-                if (noUiUnzip > 0)
-                {
-                    if (LogDue(60)) L($"解压中（Unzipper {noUiUnzip} 个）→ 窗口创建会延迟，继续等");
-                    noUiSince = DateTime.Now;
-                    launchStarted = DateTime.Now;
-                    continue;
-                }
+                // 解压豁免已在循环前部处理；这里只处理解压结束后仍无窗口的情况。
                 if (!gameUrlNudged && noUi >= 20)
                 {
                     L("QQ 进程起来了但 20 秒没窗口 → 显示浏览器并重开游戏页");

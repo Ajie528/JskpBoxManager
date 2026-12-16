@@ -131,26 +131,46 @@ public static class BoxRuntime
     }
 
     /// <summary>
-    /// 检查 Sandboxie 服务是否被拖垮；如果被拖垮且当前有管理员权限，**自动重启服务把它降回基线**。
+    /// 检查 Sandboxie 服务是否被拖垮；如果被拖垮且当前有管理员权限、且没有沙箱在跑，
+    /// **自动重启服务把它降回基线**。
     ///
     /// <para>
-    /// **注意：这个检查与「qb1 卡在游戏中心」那个故障无关。**
-    /// 2026-11-26 实测：SbieSvc 重启到 12MB 全新状态后，故障照样复现；
-    /// 而后来真正修好它的是「清空卡在驱动里的残留进程」。
-    /// 这里保留的只是针对「服务内存异常膨胀」这一独立问题的兜底。
-    /// </para>
-    /// <para>
-    /// **判据只有内存一项，阈值 250MB。** 这是 2026-11-26 用实测数据定的，
-    /// 1.5.64 的第一版判据（内存 >100MB 或 线程 >40）是错的：
+    /// **判据只有内存一项。** 这是 2026-11-26 + 2026-12-08 两次实测定的：
     /// </para>
     /// <list type="bullet">
-    /// <item>线程数没有区分度：重启后立刻就是 65 线程、一整天不变，这是 5.74.1 的常态。</item>
-    /// <item>内存 100MB 阈值太低：正常波动就能到 50MB，会误报。</item>
-    /// <item>实测健康 → 恶化的分界：重启后 10~18MB，qb12 整夜跑游戏后涨到 172MB。</item>
+    /// <item>线程数没有区分度：重启后立刻就是 65~71 线程，一整天不变，这是 5.74.1 的常态。</item>
+    /// <item>句柄数波动太大：实测同一台机器 12:04 是 485、12:49 是 283，不能当判据。</item>
+    /// <item>内存：重启后 10~20MB；连跑十几个沙箱一天后涨到 170MB 以上。</item>
     /// </list>
+    /// <para>
+    /// **阈值 100MB。** 1.5.64 的第一版是 250MB，太高了——2026-12-08 qb12 卡死那次，
+    /// 服务只有 <b>174.8MB</b>，250MB 判据完全没触发，等于形同虚设。
+    /// 而正常波动到不了 50MB，所以 100MB 既有区分度、又不会误报。
+    /// </para>
     /// <para>
     /// **为什么必须重启服务而不是等它自己降**：实测把 16 个沙箱全停（进程数 0）后
     /// 静置 30 秒，WorkingSet 仍是 177MB 纹丝不动——这是已分配不归还的内存。
+    /// </para>
+    /// <para>
+    /// **为什么「有沙箱在跑」就跳过**：停服务会把它们全部杀掉，正在挂机的游戏会掉线。
+    /// 这时不自动动手，但必须把话说明白（返回的字符串会进日志和界面），
+    /// 让用户知道可以自己点「重启 Sandboxie 服务」按钮。
+    /// </para>
+    /// <para>
+    /// ★★ **重要：重启不是万能的，别把它当成「卡在游戏中心」的唯一解。**
+    /// 2026-11-26 就实测过：把 SbieSvc 重启到 12MB 全新状态后故障<b>照样复现</b>，
+    /// 当时真正修好的是「清空卡在驱动里的残留进程」。
+    /// 而 2026-12-08 qb12 那次，重启服务确实一次就进去了。
+    /// 两次现象相同、解法不同，说明这是**同一症状下的两种成因**：
+    /// </para>
+    /// <list type="bullet">
+    /// <item>成因 A（服务资源耗尽）：SbieSvc 涨到 170MB+，重启即可 —— 本函数负责这种。</item>
+    /// <item>成因 B（驱动里有僵尸进程）：服务内存正常但 RPC 被卡住的进程占着，
+    /// 重启服务也不管用，需要停箱 / 清残留（见 <see cref="CleanupZombies"/> 的说明，
+    /// 那个判据不可靠，当时是手工处理的）。</item>
+    /// </list>
+    /// <para>
+    /// 所以调用方看到「重启了还是卡」，不要以为是重启没生效——换个方向查。
     /// </para>
     /// </summary>
     /// <returns>返回给用户看的说明；健康时返回 null。</returns>
@@ -158,11 +178,12 @@ public static class BoxRuntime
     {
         try
         {
-            long mb = Sandboxie.ServiceMemoryMb();
-            if (mb < 250) return null;
+            var st = Sandboxie.Snapshot();
+            long mb = st.MemoryMb;
+            if (mb < SbieMemoryWarnMb) return null;
 
-            var head = $"SbieSvc 已涨到 {mb}MB（重启后正常 10~20MB），这会拖垮沙箱："
-                     + "浏览器建不出子进程、卡在游戏中心，并刷 SBIE2203。";
+            var head = $"Sandboxie 服务已涨到 {mb}MB（重启后正常 10~20MB），"
+                     + "这会拖垮沙箱：浏览器建不出子进程、卡在游戏中心，并刷 SBIE2203。";
 
             if (!Sandboxie.IsElevated)
             {
@@ -171,17 +192,14 @@ public static class BoxRuntime
             }
 
             // 停服务会杀掉所有沙箱内进程，先确认没有沙箱在跑
-            int running = 0;
-            try
+            var running = Sandboxie.RunningBoxes();
+            if (running.Count > 0)
             {
-                foreach (var b in Sandboxie.QueryBoxes())
-                    if (Sandboxie.Pids(b).Count > 0) running++;
-            }
-            catch { }
-            if (running > 0)
-            {
-                Log.Box(box, "⚠ " + head + $" 但有 {running} 个沙箱还在跑，暂不重启服务（会杀掉它们）。");
-                return head + $" 但有 {running} 个沙箱还在跑，暂不重启服务（会杀掉它们）。";
+                var msg = head + $" 但有 {running.Count} 个沙箱还在跑（{string.Join("、", running)}），"
+                               + "自动重启会杀掉它们（正在挂机的游戏会掉线），所以没有动手。"
+                               + "等它们都停了之后再启动，或者手动点界面上的「重启 Sandboxie 服务」。";
+                Log.Box(box, "⚠ " + msg);
+                return msg;
             }
 
             Log.Box(box, $"Sandboxie 服务占用 {mb}MB 偏高 → 自动重启 SbieSvc 降回基线");
@@ -204,6 +222,52 @@ public static class BoxRuntime
             Log.Box(box, "检查 Sandboxie 服务健康度出错：" + ex.Message);
             return null;
         }
+    }
+
+    /// <summary>
+    /// SbieSvc 内存超过这个值就认为「被拖垮了」，启动前该重置。
+    /// 依据：正常 10~20MB、波动上限 ~50MB；实测 172~175MB 时已经会卡在游戏中心。
+    /// </summary>
+    public const long SbieMemoryWarnMb = 100;
+
+    /// <summary>
+    /// 手动重启 Sandboxie 服务（界面按钮 / 命令行调用）。
+    ///
+    /// <para>
+    /// 与 <see cref="CheckSbieHealth"/> 的区别：那个是「自动的、只在超标且没沙箱在跑时才动」，
+    /// 这个是「用户主动要求的」，所以**不做阈值判断**——哪怕只有 20MB，用户说重启就重启。
+    /// 但仍然会拒绝在沙箱有进程时动手，除非 <paramref name="force"/>。
+    /// </para>
+    /// </summary>
+    /// <param name="force">沙箱里还有进程也照停（会杀掉挂机的游戏）。界面应二次确认。</param>
+    /// <returns>(是否成功, 给用户看的说明)。</returns>
+    public static (bool Ok, string Message) RestartSandboxieService(bool force = false)
+    {
+        var before = Sandboxie.Snapshot();
+        var head = before.Found ? $"{before.MemoryMb}MB / {before.Handles} 句柄" : "未运行";
+
+        if (!Sandboxie.IsElevated)
+            return (false, $"需要管理员权限才能重启服务（当前 {head}）。请右键以管理员身份运行本程序，或直接重启电脑。");
+
+        var running = Sandboxie.RunningBoxes();
+        if (running.Count > 0 && !force)
+            return (false, $"{string.Join("、", running)} 里还有进程在跑（{running.Count} 个沙箱）。"
+                         + "停服务会把它们全部杀掉，正在挂机的游戏会掉线。"
+                         + "确认要停请先「停止沙箱」，或按住 Shift 再点一次（强制重启）。");
+
+        Log.App($"手动重启 SbieSvc（重启前 {head}，force={force}）");
+        var err = Sandboxie.RestartService();
+        if (err != null)
+        {
+            Log.App("手动重启 SbieSvc 失败：" + err);
+            return (false, $"重启失败：{err}（重启前 {head}）");
+        }
+
+        Thread.Sleep(2000);
+        var after = Sandboxie.Snapshot();
+        var detail = $"重启前 {head} → 重启后 {after.MemoryMb}MB / {after.Handles} 句柄";
+        Log.App("手动重启 SbieSvc 完成：" + detail);
+        return (true, detail + (running.Count > 0 ? $"；已停止 {running.Count} 个沙箱里的进程" : ""));
     }
 
     /// <summary>
@@ -287,8 +351,16 @@ public static class BoxRuntime
     public static void Warmup(string box, bool light)
     {
         Log.Box(box, light ? "预热沙箱（轻量重试）" : "预热沙箱（规避 SBIE2112/2181/1231）");
-        // 先看 Sandboxie 服务本身健不健康：泄漏到一定程度时下面这些预热全都会白做
-        CheckSbieHealth(box);
+        // 先看 Sandboxie 服务本身健不健康：泄漏到一定程度时下面这些预热全都会白做。
+        // 这里对所有会话类型（启动/保活/恢复/抓包）都生效，是唯一真正动手重置的地方。
+        var sbieWarn = CheckSbieHealth(box);
+        if (!string.IsNullOrEmpty(sbieWarn))
+        {
+            // 没能自动重置（有别的沙箱在跑 / 没管理员权限）：把原因留下来，
+            // 否则日志里只有「预热完成」，事后完全看不出为什么又卡在游戏中心。
+            Log.Box(box, "⚠ " + sbieWarn);
+            Log.Box(box, "⚠ 继续启动，但很可能卡在游戏中心；建议先点界面上的「重启 Sandboxie 服务」");
+        }
         if (!light) WaitRpcReady(box, 60);
         WaitBoxQuiet(box, light ? 8 : 12);
         try

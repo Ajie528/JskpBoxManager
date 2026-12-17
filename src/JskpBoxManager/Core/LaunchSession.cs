@@ -189,15 +189,19 @@ public sealed class LaunchSession
                 return;
             }
 
-            if (st.MemoryMb < BoxRuntime.SbieMemoryWarnMb)
+            long rpcMs = Sandboxie.ProbeListPidsMs(_box);
+            if (st.MemoryMb < BoxRuntime.SbieMemoryWarnMb && rpcMs <= Sandboxie.RpcSlowMs)
             {
-                L($"启动预检：SbieSvc 正常（{st.MemoryMb}MB / {st.Handles} 句柄）");
+                L($"启动预检：SbieSvc 正常（{st.MemoryMb}MB / {st.Handles} 句柄，listpids {rpcMs}ms）");
                 return;
             }
 
-            L($"启动预检：⚠ SbieSvc 已涨到 {st.MemoryMb}MB（正常 10~20MB）"
-            + "—— 这种状态下运行时很可能只建得出 network+gpu，renderer 和 ilink 起不来，"
-            + "表现就是卡在游戏中心。接下来会尝试自动重置（有别的沙箱在跑时不会动手）。");
+            if (st.MemoryMb >= BoxRuntime.SbieMemoryWarnMb)
+                L($"启动预检：⚠ SbieSvc 已涨到 {st.MemoryMb}MB（正常 10~20MB）"
+                  + "—— 运行时很可能建不出 renderer/ilink，卡在游戏中心。");
+            if (rpcMs > Sandboxie.RpcSlowMs)
+                L($"启动预检：⚠ Sbie RPC 偏慢（listpids {rpcMs}ms）—— 有 SBIE2203 / 白屏风险。"
+                  + "预热阶段会硬拦截，请先重启 Sandboxie 服务。");
         }
         catch (Exception ex) { L("启动预检（服务健康）出错：" + ex.Message); }
     }
@@ -301,8 +305,14 @@ public sealed class LaunchSession
             }
             else
             {
-                BoxRuntime.Warmup(_box, attempt > 1 && !forceFullWarmup);
+                var warmErr = BoxRuntime.Warmup(_box, attempt > 1 && !forceFullWarmup);
                 forceFullWarmup = false;
+                if (warmErr != null)
+                {
+                    L("预热中止：" + warmErr);
+                    Phase(BoxPhase.Failed, "Sandboxie 异常，请先重启服务");
+                    break;
+                }
                 BoxRuntime.ClearCrashRestore(_box);
                 baseline = Ilink.Baseline(_box);
                 L($"启动 QQ 浏览器 第 {attempt} credential {Ilink.Live(_box)}");
@@ -358,7 +368,13 @@ public sealed class LaunchSession
                     if (attempt < maxAttempts)
                     {
                         BoxRuntime.EnsureWxRuntimeInBox(_box);
-                        BoxRuntime.Warmup(_box, false);
+                        var warmErr2 = BoxRuntime.Warmup(_box, false);
+                        if (warmErr2 != null)
+                        {
+                            L("历史凭证恢复后预热失败：" + warmErr2);
+                            Phase(BoxPhase.Failed, "Sandboxie 异常，请先重启服务");
+                            break;
+                        }
                         BoxRuntime.ClearCrashRestore(_box);
                         baseline = Ilink.Baseline(_box);
                         L($"用恢复出来的凭证重开 {Ilink.Live(_box)}");
@@ -368,6 +384,12 @@ public sealed class LaunchSession
                         if (again.Opened)
                         {
                             opened = true;
+                            break;
+                        }
+                        if (again.RpcJam)
+                        {
+                            L("历史凭证恢复后遇到 RpcSs 堵塞 → 停止");
+                            Phase(BoxPhase.Failed, "Sandboxie RPC 堵塞，请先重启服务");
                             break;
                         }
                         L("历史凭证恢复后重开没进游戏 → 继续");
@@ -391,7 +413,13 @@ public sealed class LaunchSession
                 try
                 {
                     BoxRuntime.EnsureWxRuntimeInBox(_box);
-                    BoxRuntime.Warmup(_box, false);
+                    var warmErr3 = BoxRuntime.Warmup(_box, false);
+                    if (warmErr3 != null)
+                    {
+                        L("摆扫码页前预热失败：" + warmErr3);
+                        Phase(BoxPhase.Failed, "Sandboxie 异常，请先重启服务");
+                        break;
+                    }
                     BoxRuntime.ClearCrashRestore(_box);
                     baseline = Ilink.Baseline(_box);
                     L("重开以显示手动扫码页");
@@ -407,14 +435,36 @@ public sealed class LaunchSession
                 catch (Exception ex) { L("为显示扫码页而重开失败：" + ex.Message); }
             }
 
+            if (result.RpcJam)
+            {
+                L("判定 Sandboxie RpcSs 堵塞 → 停止冷启重试（再开只会更糟）");
+                Phase(BoxPhase.Failed, "Sandboxie RPC 堵塞，请先重启服务");
+                try { BoxRuntime.StopForce(_box, false); } catch { }
+                break;
+            }
             if (result.NeedColdRetry && attempt < maxAttempts)
             {
+                // 重试前再探一次：内存/RPC 已经坏了就别烧剩余次数
+                var health = BoxRuntime.AssessSbieHealth(_box);
+                if (health != BoxRuntime.SbieHealthKind.Ok)
+                {
+                    var why = BoxRuntime.DescribeSbieHealth(health, _box);
+                    L($"冷启动失败且 {why} → 停止重试");
+                    Phase(BoxPhase.Failed, "Sandboxie 异常，请先重启服务");
+                    try { BoxRuntime.StopForce(_box, false); } catch { }
+                    break;
+                }
                 L($"冷启动失败 → 重试 {attempt}/{maxAttempts}");
                 Phase(BoxPhase.Starting, $"启动没成功，正在重试（{attempt}/{maxAttempts}）…");
                 BoxRuntime.StopForce(_box, false);
                 BoxRuntime.RegisterLauncher(_box, "launch");
                 Thread.Sleep(6000);
-                BoxRuntime.WaitRpcReady(_box, 90);
+                if (!BoxRuntime.WaitRpcReady(_box, 60))
+                {
+                    L("重试前 RPC 仍不通 → 停止重试，请先重启 Sandboxie 服务");
+                    Phase(BoxPhase.Failed, "Sandboxie RPC 堵塞，请先重启服务");
+                    break;
+                }
                 BoxRuntime.EnsureWxRuntimeInBox(_box);
                 if (result.Suspected)
                 {
@@ -591,7 +641,8 @@ public sealed class LaunchSession
 
     /// <param name="CredCleared">启动后运行时把凭证写成了无效，但没出现扫码页（不能算被顶掉）。</param>
     /// <param name="Suspected">凭证被清空且出现扫码页，但启动流程看不到服务端返回，先从金库还原重试一次。</param>
-    sealed record WaitResult(bool Opened, bool NeedColdRetry, bool WaitingQr, bool SawQr, bool CredCleared = false, bool Suspected = false);
+    /// <param name="RpcJam">Sandboxie RpcSs 堵塞（解压卡死 / SBIE2203），再冷启只会更糟，应停并重启服务。</param>
+    sealed record WaitResult(bool Opened, bool NeedColdRetry, bool WaitingQr, bool SawQr, bool CredCleared = false, bool Suspected = false, bool RpcJam = false);
 
     WaitResult WaitForGame(LaunchBaseline baseline)
     {
@@ -622,6 +673,9 @@ public sealed class LaunchSession
         var _unzipSince = DateTime.MinValue;   // 首次检测到 Unzipper 时才起算（不是 WaitForGame 入口）
         var _unzipLastSeen = DateTime.MinValue;
         const int unzipGraceSec = 45;          // Unzipper 刚散尽后 renderer 仍在往上涨，继续豁免
+        int _unzipLastCount = -1;
+        var _unzipCountStableSince = DateTime.MinValue;
+        const int unzipStuckSec = 180;         // 个数长时间不变 = RpcSs 卡死，不是「还在解」
 
         // 扫码框宽限期：首次看到扫码框不立刻判「必须扫码」，先等这么久看游戏会不会自动起来。
         // 2026-12-07 实测：凭证有效时扫码框只是加载期占位页，紧随其后游戏窗就出来了，
@@ -717,6 +771,20 @@ public sealed class LaunchSession
                 {
                     if (_unzipSince == DateTime.MinValue) _unzipSince = DateTime.Now;
                     _unzipLastSeen = DateTime.Now;
+                    if (unzipWorkers != _unzipLastCount)
+                    {
+                        _unzipLastCount = unzipWorkers;
+                        _unzipCountStableSince = DateTime.Now;
+                    }
+                    else if (_unzipCountStableSince != DateTime.MinValue
+                             && (DateTime.Now - _unzipCountStableSince).TotalSeconds >= unzipStuckSec)
+                    {
+                        // qb1 2026-12-17：Unzipper 卡在 7 个将近 4 分钟，伴随成片 SBIE2203——
+                        // 不是「还在解」，是 RpcSs 堵死了。再等只会白等，冷启会更糟。
+                        L($"解压进程数卡在 {unzipWorkers} 已 {unzipStuckSec} 秒不动 → 判定 RpcSs 堵塞，停止等待");
+                        Phase(BoxPhase.Failed, "Sandboxie RPC 堵塞，请先重启服务");
+                        return new(false, false, false, sawQr, credCleared && !revoked, false, true);
+                    }
                     if (!_unzipNoted || (DateTime.Now - _unzipNotedAt).TotalSeconds >= 30)
                     {
                         _unzipNoted = true;
@@ -735,11 +803,13 @@ public sealed class LaunchSession
                     noUiSince = null;
                     if ((DateTime.Now - _unzipSince).TotalSeconds >= 900)
                     {
-                        L("解压已持续 15 分钟仍未结束 → 判定异常，冷启动重开");
-                        return new(false, true, false, sawQr, credCleared && !revoked);
+                        L("解压已持续 15 分钟仍未结束 → 判定 RpcSs 堵塞");
+                        return new(false, false, false, sawQr, credCleared && !revoked, false, true);
                     }
                     continue;
                 }
+                _unzipLastCount = -1;
+                _unzipCountStableSince = DateTime.MinValue;
                 if (_unzipLastSeen != DateTime.MinValue
                     && (DateTime.Now - _unzipLastSeen).TotalSeconds < unzipGraceSec)
                 {

@@ -325,12 +325,47 @@ public static class BoxRuntime
         int ok = 0;
         while (DateTime.Now < deadline)
         {
-            if (Sandboxie.ProbeListPidsMs(box) <= 4000) { if (++ok >= 2) return true; }
-            else ok = 0;
+            long ms = Sandboxie.ProbeListPidsMs(box);
+            if (ms <= Sandboxie.RpcSlowMs) { if (++ok >= 2) return true; }
+            else
+            {
+                ok = 0;
+                Log.Box(box, $"Sbie RPC 探测偏慢：listpids {ms}ms（阈值 {Sandboxie.RpcSlowMs}ms）");
+            }
             Thread.Sleep(2000);
         }
-        Log.Box(box, "等待后 Sbie RPC 仍然很慢（有 SBIE2203 风险）→ 继续执行");
+        Log.Box(box, "等待后 Sbie RPC 仍然很慢（有 SBIE2203 风险）→ 不应继续冷启");
         return false;
+    }
+
+    /// <summary>
+    /// 启动前综合健康评估。内存正常也可能 RpcSs 已堵塞（qb1 2026-12-17：SbieSvc 11MB 仍狂刷 SBIE2203）。
+    /// </summary>
+    public enum SbieHealthKind { Ok, MemoryHigh, RpcSlow }
+
+    public static SbieHealthKind AssessSbieHealth(string box)
+    {
+        try
+        {
+            var st = Sandboxie.Snapshot();
+            if (st.Found && st.MemoryMb >= SbieMemoryWarnMb) return SbieHealthKind.MemoryHigh;
+            if (!Sandboxie.RpcHealthy(box)) return SbieHealthKind.RpcSlow;
+            return SbieHealthKind.Ok;
+        }
+        catch { return SbieHealthKind.Ok; }
+    }
+
+    /// <summary>给界面/日志用的一句话原因。</summary>
+    public static string DescribeSbieHealth(SbieHealthKind kind, string box)
+    {
+        return kind switch
+        {
+            SbieHealthKind.MemoryHigh =>
+                $"Sandboxie 服务内存已涨到 {Sandboxie.ServiceMemoryMb()}MB（正常 10~20MB），沙箱建不出子进程并刷 SBIE2203。",
+            SbieHealthKind.RpcSlow =>
+                $"Sandboxie RPC 响应过慢（listpids > {Sandboxie.RpcSlowMs}ms），RpcSs 堵塞中，继续启动只会白屏并刷 SBIE2203。",
+            _ => "Sandboxie 服务正常",
+        };
     }
 
     public static bool WaitBoxQuiet(string box, int timeoutSec)
@@ -347,21 +382,47 @@ public static class BoxRuntime
         return false;
     }
 
-    /// <summary>冷启动时第一次注入常遇到 SBIE2112/2181，然后 WeChatAppEx SBIE1231。先跑一个小命令把沙箱暖起来。</summary>
-    public static void Warmup(string box, bool light)
+    /// <summary>
+    /// 冷启动时第一次注入常遇到 SBIE2112/2181，然后 WeChatAppEx SBIE1231。先跑一个小命令把沙箱暖起来。
+    /// </summary>
+    /// <returns>
+    /// null = 可以继续启动；非 null = 不应再开浏览器（原因给用户看）。
+    /// ★ 2026-12-17 qb1：以前 RPC 慢也「继续启动」，三次冷启全部白屏刷 SBIE2203，把 RpcSs 越挤越死。
+    /// </returns>
+    public static string Warmup(string box, bool light)
     {
         Log.Box(box, light ? "预热沙箱（轻量重试）" : "预热沙箱（规避 SBIE2112/2181/1231）");
+        try { BoxSetup.EnsureImeBreakout(box); } catch { }
+
         // 先看 Sandboxie 服务本身健不健康：泄漏到一定程度时下面这些预热全都会白做。
         // 这里对所有会话类型（启动/保活/恢复/抓包）都生效，是唯一真正动手重置的地方。
         var sbieWarn = CheckSbieHealth(box);
         if (!string.IsNullOrEmpty(sbieWarn))
         {
-            // 没能自动重置（有别的沙箱在跑 / 没管理员权限）：把原因留下来，
-            // 否则日志里只有「预热完成」，事后完全看不出为什么又卡在游戏中心。
             Log.Box(box, "⚠ " + sbieWarn);
-            Log.Box(box, "⚠ 继续启动，但很可能卡在游戏中心；建议先点界面上的「重启 Sandboxie 服务」");
+            // 内存超标且没能自动重启 → 硬停，禁止「明知会挂还开浏览器」
+            Log.Box(box, "⚠ 拒绝继续启动（先点顶栏「重启 Sandboxie 服务」）");
+            return sbieWarn + " 请先点顶栏「重启 Sandboxie 服务」后再启动。";
         }
-        if (!light) WaitRpcReady(box, 60);
+
+        if (!light)
+        {
+            if (!WaitRpcReady(box, 45))
+            {
+                var msg = DescribeSbieHealth(SbieHealthKind.RpcSlow, box)
+                        + " 请先点顶栏「重启 Sandboxie 服务」（会杀掉所有沙箱进程）后再启动。";
+                Log.Box(box, "⚠ " + msg);
+                return msg;
+            }
+        }
+        else if (!Sandboxie.RpcHealthy(box))
+        {
+            var msg = DescribeSbieHealth(SbieHealthKind.RpcSlow, box)
+                    + " 轻量预热检测到 RPC 仍堵塞 → 停止重试。";
+            Log.Box(box, "⚠ " + msg);
+            return msg;
+        }
+
         WaitBoxQuiet(box, light ? 8 : 12);
         try
         {
@@ -373,6 +434,7 @@ public static class BoxRuntime
         if (!light) WaitBoxQuiet(box, 8);
         EnsureWxRuntimeInBox(box);
         Log.Box(box, "预热完成");
+        return null;
     }
 
     // ---------- 后台启动进程登记 ----------

@@ -228,13 +228,24 @@ public static class Sandboxie
         return result;
     }
 
-    /// <summary>listpids 本身的耗时：开机后 SbieSvc RPC 没就绪时会很慢。</summary>
-    public static long ProbeListPidsMs(string box)
+    /// <summary>
+    /// listpids 本身的耗时：开机后或 RpcSs 堵塞时会很慢 / 超时。
+    /// 健康时通常 &lt;200ms；&gt;<see cref="RpcSlowMs"/> 就按「RPC 不健康」处理。
+    /// </summary>
+    /// <param name="timeoutMs">探测超时。健康检查用短超时（默认 5s），避免卡死启动流程。</param>
+    public static long ProbeListPidsMs(string box, int timeoutMs = 5000)
     {
         var sw = Stopwatch.StartNew();
-        Pids(box);
+        if (!EnvDetect.SbieOk || !BoxExists(box)) return sw.ElapsedMilliseconds;
+        ProcessUtil.Run(EnvDetect.SbieStart, new[] { "/box:" + box, "/listpids" }, timeoutMs);
         return sw.ElapsedMilliseconds;
     }
+
+    /// <summary>listpids 超过这个耗时，视为 Sandboxie RPC / RpcSs 堵塞（会刷 SBIE2203）。</summary>
+    public const int RpcSlowMs = 4000;
+
+    /// <summary>当前 RPC 是否够快（连续探测一次）。</summary>
+    public static bool RpcHealthy(string box) => ProbeListPidsMs(box) <= RpcSlowMs;
 
     public static void Terminate(string box)
     {

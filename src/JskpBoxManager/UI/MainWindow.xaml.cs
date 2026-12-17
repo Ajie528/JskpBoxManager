@@ -628,40 +628,78 @@ public partial class MainWindow : Window
     }
 
     /// <summary>
-    /// SbieSvc 内存超标时提醒一次，让用户决定「先重启服务」还是「就这样启动」。
-    /// 返回 false 表示用户选择先去重启（本次启动取消）。
+    /// SbieSvc 内存超标或 RPC 堵塞时提醒一次。
+    /// 「是」= 立刻重启服务（可带 force），成功后允许继续启动；「否」= 取消本次启动。
     ///
     /// <para>
-    /// 为什么不在启动流程里自动重启：那个条件（"没有沙箱在跑"）在 16 个号常驻的场景下
-    /// 几乎永远不成立，所以必须在这里、由用户当面决定要不要牺牲在挂机的号。
+    /// ★ 2026-12-17：以前只看内存。qb1 当天 SbieSvc 已回到 11MB，但 RpcSs 仍堵塞，
+    /// 预检放行后三次冷启全部白屏刷 SBIE2203。现在内存和 listpids 延迟都查。
     /// </para>
     /// </summary>
     async Task<bool> WarnIfSbieUnhealthyAsync()
     {
-        long mb;
-        try { mb = await Task.Run(Sandboxie.ServiceMemoryMb); }
+        string probeBox = Selected.FirstOrDefault()?.Box ?? Sandboxie.QueryBoxes().FirstOrDefault() ?? "qb1";
+        BoxRuntime.SbieHealthKind health;
+        long mb = 0;
+        long rpcMs = 0;
+        try
+        {
+            (health, mb, rpcMs) = await Task.Run(() =>
+            {
+                var st = Sandboxie.Snapshot();
+                long mem = st.Found ? st.MemoryMb : 0;
+                long ms = Sandboxie.ProbeListPidsMs(probeBox);
+                var kind = mem >= BoxRuntime.SbieMemoryWarnMb ? BoxRuntime.SbieHealthKind.MemoryHigh
+                    : ms > Sandboxie.RpcSlowMs ? BoxRuntime.SbieHealthKind.RpcSlow
+                    : BoxRuntime.SbieHealthKind.Ok;
+                return (kind, mem, ms);
+            });
+        }
         catch { return true; }
-        if (mb < BoxRuntime.SbieMemoryWarnMb) return true;
+        if (health == BoxRuntime.SbieHealthKind.Ok) return true;
 
-        // 超标才查有哪些在跑：这一步要逐个 listpids，16 个号约 2 秒，不能放 UI 线程
-        SetStatus($"Sandboxie 服务已占用 {mb}MB，正在检查有哪些沙箱在跑…");
+        SetStatus("Sandboxie 异常，正在检查有哪些沙箱在跑…");
         List<string> running;
         try { running = await Task.Run(Sandboxie.RunningBoxes); }
         catch { running = new List<string>(); }
         SetStatus("就绪");
 
-        var text = $"Sandboxie 服务（SbieSvc）现在占用 {mb}MB，正常只有 10~20MB。\n\n"
-                 + "服务涨到这个程度时，沙箱内的浏览器和微信运行时很可能建不出子进程，"
-                 + "表现就是「启动后一直停在游戏中心，怎么等都不进游戏」。\n\n"
+        var reason = health == BoxRuntime.SbieHealthKind.MemoryHigh
+            ? $"服务内存已涨到 {mb}MB（正常 10~20MB）"
+            : $"RPC 响应过慢（listpids {rpcMs}ms，正常通常 <200ms）";
+
+        var text = $"Sandboxie 当前异常：{reason}。\n\n"
+                 + "这种状态下沙箱里的浏览器/微信运行时建不出子进程，"
+                 + "表现就是白屏、卡在游戏中心，并刷 SBIE2203。继续启动只会越卡越死。\n\n"
                  + (running.Count > 0
                      ? $"现在还有 {running.Count} 个沙箱在跑（{string.Join("、", running)}），重启服务会把它们全部杀掉，挂机的游戏会掉线。\n\n"
                      : "现在没有沙箱在跑，可以直接重启。\n\n")
-                 + "建议：先点「是」去重启服务，再重新启动游戏（成功率最高）。\n"
-                 + "点「否」= 就这样启动（可能卡住，需要的话回来点顶栏的「重启 Sandboxie 服务」）。";
+                 + "点「是」= 立即重启 Sandboxie 服务，然后继续启动游戏。\n"
+                 + "点「否」= 取消本次启动。";
 
-        var r = MessageBox.Show(this, text, "Sandboxie 服务偏高，建议先重启",
+        var r = MessageBox.Show(this, text, "Sandboxie 异常，建议先重启服务",
             MessageBoxButton.YesNo, MessageBoxImage.Warning);
-        return r == MessageBoxResult.No;   // Yes = 先去重启，取消本次启动
+        if (r != MessageBoxResult.Yes) return false;
+
+        bool force = running.Count > 0;
+        if (force)
+        {
+            var confirm = MessageBox.Show(this,
+                $"将强制重启服务并杀掉这些沙箱进程：{string.Join("、", running)}。\n挂机的游戏会掉线。确定？",
+                "确认强制重启", MessageBoxButton.YesNo, MessageBoxImage.Warning);
+            if (confirm != MessageBoxResult.Yes) return false;
+        }
+
+        var (ok, msg) = await RunBusy("正在重启 Sandboxie 服务…",
+            () => BoxRuntime.RestartSandboxieService(force));
+        SetStatus(ok ? "Sandboxie 服务已重启：" + msg : msg);
+        if (!ok)
+        {
+            MessageBox.Show(this, msg, "重启 Sandboxie 服务失败", MessageBoxButton.OK, MessageBoxImage.Warning);
+            return false;
+        }
+        ShowBanner("Sandboxie 服务已重置：" + msg + "。正在继续启动…", "知道了", HideBanner);
+        return true;
     }
 
     static void LaunchProcess(string verb, string box)

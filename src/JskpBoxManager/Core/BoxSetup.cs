@@ -56,6 +56,7 @@ public static class BoxSetup
 
         Sandboxie.AppendMissing(box, "OpenIpcPath", new[] { @"\RPC Control\*", @"BaseNamedObjects\*", @"\BaseNamedObjects\*" });
         Sandboxie.AppendMissing(box, "OpenWinClass", new[] { "IME", "MSCTFIME UI", "*SoPY*", "*Sogou*" });
+        EnsureImeBreakout(box);
 
         var prof = BoxPaths.Vault(box);
         var userData = Path.Combine(prof, "userdata");
@@ -76,6 +77,35 @@ public static class BoxSetup
             "Weixin.exe", "WeixinExt.exe", "WeChat.exe", "WeChatAppEx.exe", "WeChatAppHost.exe", "QQBrowser.exe", "MAL.exe",
             "GameAssist.exe", "GameAssistLauncher.exe", "GameAssistService.exe", "Androws.exe", "AndrowsLauncher.exe", "CefRendererProcess.exe",
         });
+    }
+
+    /// <summary>
+    /// 把搜狗/拼音输入法助手进程「打出」沙箱（BreakoutProcess）。
+    ///
+    /// <para>
+    /// 输入法窗口类仍用 OpenWinClass 共享，候选框能看见；但 SGTool / SogouCloud 等
+    /// 若在沙箱内跑，每次都会向 SandboxieRpcSs 注册，多开时把 RPC 通道挤爆，
+    /// 日志里就是成片的 <c>SBIE2203 RPCSS_SXS - SGTool/SogouCloud</c>。
+    /// Breakout 后它们在宿主机跑，不再占沙箱 RpcSs。
+    /// </para>
+    /// </summary>
+    public static void EnsureImeBreakout(string box)
+    {
+        if (!Sandboxie.IsBoxName(box) || !EnvDetect.SbieOk) return;
+        var list = new[]
+        {
+            "SogouCloud.exe", "SGTool.exe", "SogouComMgr.exe", "SGBizLauncher.exe",
+            "SGDownload.exe", "SGSmart.exe", "SogouExe.exe", "PinyinUp.exe",
+            "biz_helper.exe", "userNetSchedule.exe",
+        };
+        var before = Sandboxie.Query(box, "BreakoutProcess");
+        Sandboxie.AppendMissing(box, "BreakoutProcess", list);
+        var after = Sandboxie.Query(box, "BreakoutProcess");
+        if (after.Count > before.Count)
+        {
+            Log.Box(box, $"已为输入法助手配置 BreakoutProcess（+{after.Count - before.Count}），减少 RpcSs 占用");
+            try { Sandboxie.Reload(); } catch { }
+        }
     }
 
     public static string CreateBox(IEnumerable<string> existing)

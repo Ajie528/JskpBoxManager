@@ -566,7 +566,12 @@ public sealed class RefreshSession
                 BoxRuntime.EnsureWxRuntimeInBox(_box);
                 if (!r.CredCleared) VaultSync.PushVaultToLive(_box);
             }
-            BoxRuntime.Warmup(_box, attempt > 1);
+            var warmErr = BoxRuntime.Warmup(_box, attempt > 1);
+            if (warmErr != null)
+            {
+                L("保活预热中止：" + warmErr);
+                break;
+            }
             BoxRuntime.ClearCrashRestore(_box);
             var baseline = Ilink.Baseline(_box);
             r.LaunchUtc = DateTime.UtcNow;

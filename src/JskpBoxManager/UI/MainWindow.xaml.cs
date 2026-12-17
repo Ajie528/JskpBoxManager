@@ -209,6 +209,14 @@ public partial class MainWindow : Window
         _ = CheckUpdateAsync();
         if (!CheckEnvBanner()) { _timer.Start(); SetStatus("缺少必要软件，见上方提示"); return; }
 
+        // 升级后给所有已有沙箱套上「禁用搜狗 / 微软拼音」策略（只在配置有变时写 ini）
+        try
+        {
+            int n = await Task.Run(BoxSetup.ApplyImePolicyToAllBoxes);
+            if (n > 0) SetStatus($"已为 {n} 个沙箱禁用搜狗输入法（改用微软拼音）");
+        }
+        catch { }
+
         await RefreshAsync();
         _timer.Start();
         TryStartProtocolServer();

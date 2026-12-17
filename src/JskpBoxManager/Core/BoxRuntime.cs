@@ -392,7 +392,7 @@ public static class BoxRuntime
     public static string Warmup(string box, bool light)
     {
         Log.Box(box, light ? "预热沙箱（轻量重试）" : "预热沙箱（规避 SBIE2112/2181/1231）");
-        try { BoxSetup.EnsureImeBreakout(box); } catch { }
+        try { BoxSetup.ApplyImePolicy(box); } catch { }
 
         // 先看 Sandboxie 服务本身健不健康：泄漏到一定程度时下面这些预热全都会白做。
         // 这里对所有会话类型（启动/保活/恢复/抓包）都生效，是唯一真正动手重置的地方。

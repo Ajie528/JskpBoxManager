@@ -46,17 +46,12 @@ public static class BoxSetup
         Sandboxie.AppendMissing(box, "LingerProcess", new[] { "WeChatAppEx.exe", "WeChatAppHost.exe", "QQBrowser.exe" });
         Sandboxie.AppendMissing(box, "Template", new[] { "SkipHook", "AutoRecoverIgnore", "LingerPrograms", "FileCopy" });
 
-        // 旧配置拦截搜狗会导致沙箱内看不到输入/候选；整表重建，去掉输入法相关项
-        var keep = Sandboxie.Query(box, "ClosedFilePath")
-            .Where(p => !Regex.IsMatch(p, @"Sogou|SGTool|SGSmart|SogouExe|SoPY|sogoupy|\.ime", RegexOptions.IgnoreCase)).ToList();
         foreach (var p in new[] { @"*\GameAssistEmulator.exe", @"*\GameAssistVm.exe", @"*\TGABoxHeadless.exe", @"*\AndrowsFG.exe" })
-            if (!keep.Contains(p)) keep.Add(p);
-        Sandboxie.Clear(box, "ClosedFilePath");
-        foreach (var p in keep) Sandboxie.Append(box, "ClosedFilePath", p);
+            Sandboxie.AppendMissing(box, "ClosedFilePath", new[] { p });
 
         Sandboxie.AppendMissing(box, "OpenIpcPath", new[] { @"\RPC Control\*", @"BaseNamedObjects\*", @"\BaseNamedObjects\*" });
-        Sandboxie.AppendMissing(box, "OpenWinClass", new[] { "IME", "MSCTFIME UI", "*SoPY*", "*Sogou*" });
-        EnsureImeBreakout(box);
+        // 沙箱内禁用搜狗、改走微软拼音（见 ApplyImePolicy）
+        ApplyImePolicy(box, reload: false);
 
         var prof = BoxPaths.Vault(box);
         var userData = Path.Combine(prof, "userdata");
@@ -79,34 +74,129 @@ public static class BoxSetup
         });
     }
 
+    /// <summary>搜狗相关路径/进程：沙箱内一律 ClosedFilePath 拦截，防止进箱刷 SBIE2203。</summary>
+    static readonly string[] SogouClosedPaths =
+    {
+        @"*\SogouInput\*",
+        @"*\Sogou*",
+        @"*\SGTool.exe",
+        @"*\SogouCloud.exe",
+        @"*\SogouComMgr.exe",
+        @"*\SGBizLauncher.exe",
+        @"*\SGDownload.exe",
+        @"*\SGSmart.exe",
+        @"*\SogouExe.exe",
+        @"*\PinyinUp.exe",
+        @"*\biz_helper.exe",
+        @"*\userNetSchedule.exe",
+        @"*\SogouPY.ime",
+        @"*\sogoupy.ime",
+        @"*\SoPY.ime",
+    };
+
+    static readonly Regex SogouNameRx = new(
+        @"Sogou|SGTool|SGSmart|SogouExe|SoPY|sogoupy|SogouCloud|SogouComMgr|SGBiz|SGDownload|PinyinUp|biz_helper|userNetSchedule",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
     /// <summary>
-    /// 把搜狗/拼音输入法助手进程「打出」沙箱（BreakoutProcess）。
+    /// 沙箱内禁用搜狗输入法，改走微软拼音。
     ///
     /// <para>
-    /// 输入法窗口类仍用 OpenWinClass 共享，候选框能看见；但 SGTool / SogouCloud 等
-    /// 若在沙箱内跑，每次都会向 SandboxieRpcSs 注册，多开时把 RPC 通道挤爆，
-    /// 日志里就是成片的 <c>SBIE2203 RPCSS_SXS - SGTool/SogouCloud</c>。
-    /// Breakout 后它们在宿主机跑，不再占沙箱 RpcSs。
+    /// 旧策略是 OpenWinClass=*Sogou* + BreakoutProcess：助手仍会碰 RpcSs，进游戏后继续刷
+    /// SBIE2203，游戏偶发卡顿。现在改为：
+    /// </para>
+    /// <list type="bullet">
+    /// <item>ClosedFilePath 拦截搜狗安装目录与助手 exe（沙箱内加载不了搜狗）</item>
+    /// <item>去掉 *Sogou* / *SoPY* 窗口类直通</item>
+    /// <item>保留 IME / MSCTFIME UI，并打开 CoreUI IPC，让微软拼音候选框可用</item>
+    /// </list>
+    /// <para>
+    /// 宿主机若默认仍是搜狗：沙箱内切到微软拼音（Win+空格），或把系统默认改成微软拼音。
     /// </para>
     /// </summary>
-    public static void EnsureImeBreakout(string box)
+    public static bool ApplyImePolicy(string box, bool reload = true)
     {
-        if (!Sandboxie.IsBoxName(box) || !EnvDetect.SbieOk) return;
-        var list = new[]
+        if (!Sandboxie.IsBoxName(box) || !EnvDetect.SbieOk) return false;
+        bool changed = false;
+
+        // 1) ClosedFilePath：保留非搜狗项 + 游戏辅助拦截 + 搜狗拦截
+        var closed = Sandboxie.Query(box, "ClosedFilePath")
+            .Where(p => !SogouNameRx.IsMatch(p))
+            .ToList();
+        foreach (var p in new[] { @"*\GameAssistEmulator.exe", @"*\GameAssistVm.exe", @"*\TGABoxHeadless.exe", @"*\AndrowsFG.exe" })
+            if (!closed.Contains(p, StringComparer.OrdinalIgnoreCase)) closed.Add(p);
+        foreach (var p in SogouClosedPaths)
+            if (!closed.Contains(p, StringComparer.OrdinalIgnoreCase)) closed.Add(p);
+        var oldClosed = Sandboxie.Query(box, "ClosedFilePath");
+        if (oldClosed.Count != closed.Count
+            || oldClosed.Except(closed, StringComparer.OrdinalIgnoreCase).Any()
+            || closed.Except(oldClosed, StringComparer.OrdinalIgnoreCase).Any())
         {
-            "SogouCloud.exe", "SGTool.exe", "SogouComMgr.exe", "SGBizLauncher.exe",
-            "SGDownload.exe", "SGSmart.exe", "SogouExe.exe", "PinyinUp.exe",
-            "biz_helper.exe", "userNetSchedule.exe",
-        };
-        var before = Sandboxie.Query(box, "BreakoutProcess");
-        Sandboxie.AppendMissing(box, "BreakoutProcess", list);
-        var after = Sandboxie.Query(box, "BreakoutProcess");
-        if (after.Count > before.Count)
-        {
-            Log.Box(box, $"已为输入法助手配置 BreakoutProcess（+{after.Count - before.Count}），减少 RpcSs 占用");
-            try { Sandboxie.Reload(); } catch { }
+            Sandboxie.Clear(box, "ClosedFilePath");
+            foreach (var p in closed) Sandboxie.Append(box, "ClosedFilePath", p);
+            changed = true;
         }
+
+        // 2) OpenWinClass：只留系统 IME 窗口类，去掉搜狗
+        var winWanted = new[] { "IME", "MSCTFIME UI" };
+        var winHave = Sandboxie.Query(box, "OpenWinClass");
+        var winKeep = winHave.Where(p => !SogouNameRx.IsMatch(p)
+            && !p.Equals("*SoPY*", StringComparison.OrdinalIgnoreCase)
+            && !p.Equals("*Sogou*", StringComparison.OrdinalIgnoreCase)).ToList();
+        foreach (var w in winWanted)
+            if (!winKeep.Contains(w, StringComparer.OrdinalIgnoreCase)) winKeep.Add(w);
+        if (winHave.Count != winKeep.Count
+            || winHave.Except(winKeep, StringComparer.OrdinalIgnoreCase).Any()
+            || winKeep.Except(winHave, StringComparer.OrdinalIgnoreCase).Any())
+        {
+            Sandboxie.Clear(box, "OpenWinClass");
+            foreach (var w in winKeep) Sandboxie.Append(box, "OpenWinClass", w);
+            changed = true;
+        }
+
+        // 3) 微软拼音所需 IPC（Win10/11 CoreUI）
+        var ipcBefore = Sandboxie.Query(box, "OpenIpcPath").Count;
+        Sandboxie.AppendMissing(box, "OpenIpcPath", new[]
+        {
+            @"\BaseNamedObjects\[CoreUI]-PID*",
+            @"\BaseNamedObjects\[CoreUI]-*",
+        });
+        if (Sandboxie.Query(box, "OpenIpcPath").Count > ipcBefore) changed = true;
+
+        // 4) 去掉旧的搜狗 Breakout（已改为直接拦截，Breakout 不再需要）
+        var br = Sandboxie.Query(box, "BreakoutProcess");
+        var brKeep = br.Where(p => !SogouNameRx.IsMatch(p)).ToList();
+        if (brKeep.Count != br.Count)
+        {
+            Sandboxie.Clear(box, "BreakoutProcess");
+            foreach (var p in brKeep) Sandboxie.Append(box, "BreakoutProcess", p);
+            changed = true;
+        }
+
+        if (changed)
+        {
+            Log.Box(box, "输入法策略：沙箱内已禁用搜狗，改用微软拼音（ClosedFilePath + CoreUI IPC）");
+            if (reload) try { Sandboxie.Reload(); } catch { }
+        }
+        return changed;
     }
+
+    /// <summary>给已有沙箱批量套用输入法策略（启动时 / 升级后一次）。</summary>
+    public static int ApplyImePolicyToAllBoxes()
+    {
+        if (!EnvDetect.SbieOk) return 0;
+        int n = 0;
+        foreach (var box in Sandboxie.QueryBoxes())
+        {
+            try { if (ApplyImePolicy(box, reload: false)) n++; }
+            catch (Exception ex) { Log.Box(box, "应用输入法策略失败：" + ex.Message); }
+        }
+        if (n > 0) try { Sandboxie.Reload(); } catch { }
+        return n;
+    }
+
+    /// <summary>兼容旧调用名：现已改为拦截搜狗而非 Breakout。</summary>
+    public static void EnsureImeBreakout(string box) => ApplyImePolicy(box);
 
     public static string CreateBox(IEnumerable<string> existing)
     {
